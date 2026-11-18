@@ -1,0 +1,12 @@
+{
+  "axis_label": "Synthetic ToF channel",
+  "axis_order": "CYX",
+  "axis_values": [
+    1.0,
+    2.0,
+    3.0
+  ],
+  "quantity_kind": "reconstructed_counts",
+  "synthetic": true,
+  "unit": "counts"
+}

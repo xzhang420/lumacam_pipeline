@@ -1,0 +1,13 @@
+include README.md AGENTS.md user_manual.md
+include lumacam_processing.ipynb lumacam_visualization.ipynb
+include setup_environment.py setup_ubuntu.sh setup_windows.cmd windows_smoke.py
+include launch_processing.sh launch_processing.cmd launch_visualization.sh launch_visualization.cmd
+recursive-include src *.py *.json *.ini *.txt *.csv *.md
+recursive-include tests *.py
+recursive-include docs *.md *.json *.ini *.png *.svg
+recursive-include examples *.md *.json *.ini *.csv *.txt *.tif *.tiff *.fits *.npy *.npz
+prune .workflow1
+prune .venv
+prune build
+prune dist
+global-exclude __pycache__ *.py[cod] *.log .ipynb_checkpoints

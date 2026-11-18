@@ -1,0 +1,224 @@
+{
+  "decisions": {
+    "ec.adding_current_sign": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": "negative"
+    },
+    "ec.capacity_anchor": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": "zero_at_first"
+    },
+    "ec.capacity_semantics": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": "resetting_counter"
+    },
+    "ec.capacity_to_thickness": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": 0.5
+    },
+    "ec.conversion_basis": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": "Synthetic author declaration: 0.5 um per mAh; no material claim."
+    },
+    "ec.file_boundary_policy": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": "continuation"
+    },
+    "ec.reset_policy": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": "declared_segments"
+    },
+    "ec.reset_tolerance_mah": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": 1e-10
+    },
+    "ec.segments": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": [
+        {
+          "event": "anchor",
+          "index": 0,
+          "polarity": "adding"
+        },
+        {
+          "event": "restart",
+          "index": 3,
+          "polarity": "removing"
+        }
+      ]
+    },
+    "ec.tolerance_seconds": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": 30.0
+    },
+    "ec.zero_current_ma": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": 1.0
+    },
+    "exsitu.background_experiment": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": "exp002_BG"
+    },
+    "exsitu.background_first_n": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": 2
+    },
+    "exsitu.beam_max_interval_seconds": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": 8.0
+    },
+    "exsitu.beam_timezone": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": "Europe/Zurich"
+    },
+    "exsitu.nominal_exposure_seconds": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": 4.0
+    },
+    "exsitu.quantity_kind": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": "calibrated_thickness"
+    },
+    "exsitu.reference_bin_x": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": 1
+    },
+    "exsitu.reference_bin_y": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": 1
+    },
+    "exsitu.reference_experiment": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": "exp001_OB"
+    },
+    "exsitu.reference_thickness_um": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": 2.0
+    },
+    "exsitu.sample_experiments": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": [
+        "exp003_sample_A",
+        "exp004_sample_B"
+      ]
+    },
+    "operando.active_threshold": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": 0.5
+    },
+    "operando.electrode_area_mm2": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": 113.0
+    },
+    "operando.pixel_size_um": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": 1000.0
+    },
+    "operando.quantity_kind": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": "calibrated_thickness"
+    },
+    "operando.roi": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": {
+        "r0": 6,
+        "x0": 8,
+        "y0": 8
+      }
+    },
+    "operando.unit": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": "um"
+    },
+    "portable.fits.fits_hdu": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": "0"
+    },
+    "portable.fits.quantity_kind": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": "generic_signal"
+    },
+    "portable.fits.unit": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": "a.u."
+    },
+    "portable.generic.quantity_kind": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": "generic_signal"
+    },
+    "portable.generic.unit": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": "a.u."
+    },
+    "portable.tiff.quantity_kind": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": "generic_signal"
+    },
+    "portable.tiff.timestamp_timezone": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": "UTC"
+    },
+    "portable.tiff.unit": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": "a.u."
+    },
+    "portable.tof.axis_label": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": "Synthetic ToF channel"
+    },
+    "portable.tof.axis_order": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": "CYX"
+    },
+    "portable.tof.axis_values": {
+      "rationale": "Known by construction of this tiny fixture.",
+      "source": "synthetic_fixture_author",
+      "value": [
+        1.0,
+        2.0,
+        3.0
+      ]
+    }
+  },
+  "schema_version": 1,
+  "source": "bundled synthetic fixture author; never real-data defaults",
+  "synthetic": true
+}

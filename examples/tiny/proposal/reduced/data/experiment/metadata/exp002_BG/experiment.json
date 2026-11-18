@@ -1,0 +1,16 @@
+{
+  "expected_runs": [
+    "exp002_BG_00000",
+    "exp002_BG_00001"
+  ],
+  "experiment": "exp002_BG",
+  "runs": {
+    "exp002_BG_00000": {
+      "status": "completed"
+    },
+    "exp002_BG_00001": {
+      "status": "completed"
+    }
+  },
+  "synthetic": true
+}

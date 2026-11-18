@@ -1,0 +1,384 @@
+# Local runbook
+
+Use this bundle and its explicit task decisions. No private skill, previous conversation or remote service is needed. Preserve inputs and notebook files. Start by identifying **processing** or **analysis/visualization**; raw reduction is outside this package.
+
+For natural-language data-run requests, follow the
+[flexible data-run workflow](data-run-workflow.md), which routes processing only,
+analysis/visualization only, or both to the commands below and defines pilot,
+resume, reporting and optional agent roles.
+
+## Setup and diagnostics
+
+From the software folder:
+
+```sh
+python setup_environment.py
+python setup_environment.py --install
+```
+
+The second command is the explicit dependency-install/download step. Later use `./launch_processing.sh` or `./launch_visualization.sh` on Ubuntu; use the matching `.cmd` on Windows. They launch authenticated localhost Jupyter with the project-local kernel. Never disable authentication or expose the server to the network to solve a launch problem.
+
+On Windows, `setup_windows.cmd` performs setup checks; `setup_windows.cmd --install` explicitly authorizes installing dependencies. Then double-click the matching notebook launcher.
+
+For the commands below, activate `.venv` on Ubuntu (`. .venv/bin/activate`). On Windows, replace `python` with `.venv\Scripts\python.exe`; no PowerShell policy change is required.
+
+```sh
+python -m lumacam_pipeline doctor --json
+python -m lumacam_pipeline catalog --kind actions
+python -m lumacam_pipeline catalog --kind settings
+```
+
+Doctor works even without scientific imports and explains missing dependencies. FFmpeg is optional for movies only. Native Windows installation/GUI execution needs its own smoke check; Linux contract tests do not establish that result.
+
+When FFmpeg is missing, requested numerical and figure actions still run. The movie receives an explicit unavailable record, and CLI delivery remains incomplete with a nonzero exit. Install FFmpeg and request the movie again to complete that deliverable.
+
+Windows smoke check: unpack to a path containing a space, run setup, run doctor, launch each notebook, confirm the kernel path is inside this folder's `.venv`, then execute one synthetic recipe and open its PDF and figure. Record the commands, package versions, kernel, exits and product paths. Leave native Windows status pending until actually tested.
+
+## Tiny synthetic recipes
+
+Create a **new** directory. The generator refuses existing directories and creates no raw detector files.
+
+```sh
+python -m lumacam_pipeline.synthetic_recipes create --output demo
+```
+
+`demo/decisions.json` contains the synthetic author's choices and their provenance. Naive TIFF/beam clocks need their declared zones; the FITS files contain two image HDUs; the ToF axis is declared in an adjacent metadata JSON. `demo/fixture_manifest.json` contains source hashes and known numerical answers for checking; it is not a model of a real experiment. `demo/configs/` contains source templates. Validate before running:
+
+```sh
+python -m lumacam_pipeline.synthetic_recipes validate --root demo --family exsitu --variant shared
+python -m lumacam_pipeline.synthetic_recipes run --root demo --family exsitu --variant shared
+```
+
+Run the variants applicable to each task family:
+
+| Family | Variants | Explicit plan |
+| --- | --- | --- |
+| `exsitu` | `shared`, `first_frames` | Prepare declared shared OB and optional shared BG; validate prepared inputs; process the two selected sample experiments; deliver processing reports |
+| `operando` | `with_ec`, `without_ec` | Analyze already-processed images; quality/ROI/inhomogeneity, selected images and CSV; optional declared EC, finite matching and combined curve |
+| `portable` | `tiff`, `fits`, `generic`, `tof` | Analyze existing TIFF/FITS or generic images, or a reconstructed ToF cube; no correction or raw reduction |
+
+Use the same `validate` then `run` commands with the table's family/variant. `validate --full` includes complete typed readiness, effective settings/origins, exact reads and planned targets. Ex-situ validation first checks the source preparation plan. After readiness, `run` atomically saves the declared source plan to `demo/proposal/reduced/analysis/lumacam_pipeline.ini` **before** shared OB/BG preparation. A failed main-config save blocks preparation. It then validates the prepared-input batch, updates that same main INI with the exact prepared OB/BG paths, reloads it and processes the samples. Validation never saves or prepares anything, and source templates remain unchanged.
+
+An existing main INI is preserved by default: `run` exits with `CONFIG_EXISTS` before writing anything. Reopen that main to resume its settings. To run the other authorized synthetic variant, or deliberately replace the main with the recipe's declared settings, use the explicit backup choice:
+
+```sh
+python -m lumacam_pipeline.synthetic_recipes validate --root demo --family exsitu --variant first_frames
+python -m lumacam_pipeline.synthetic_recipes run --root demo --family exsitu --variant first_frames --replace-main-with-backup
+```
+
+This retains the previous INI bytes in a sibling `.bak` (or numbered backup), including when the old main is unversioned. It does not silently migrate or reuse the old scientific choices. Existing result snapshots remain evidence of their own runs.
+
+Each run writes `demo/recipe_records/<family>_<variant>.json` with actual decisions, actions, statuses and output paths. Ex-situ records include `main_config`, the replacement policy and any backup path/hash; the initial save is recorded before preparation. Processing lives inside the synthetic proposal's `reduced/analysis/`; analysis profiles live in `demo/analysis/`. Read the record's `overview_md` and `overview_pdf` paths. Reopen `main_config` or the profile settings named there, rather than creating a competing config. For example, check the saved ex-situ main without writing anything:
+
+```sh
+python -m lumacam_pipeline --config demo/proposal/reduced/analysis/lumacam_pipeline.ini process-batch --experiments exp003_sample_A exp004_sample_B --validate-only
+```
+
+Check a missing-decision negative without editing any file:
+
+```sh
+python -m lumacam_pipeline.synthetic_recipes validate --root demo --family exsitu --variant shared --omit exsitu.beam_timezone
+python -m lumacam_pipeline.synthetic_recipes validate --root demo --family operando --variant with_ec --omit ec.capacity_semantics
+python -m lumacam_pipeline.synthetic_recipes validate --root demo --family portable --variant fits --omit portable.fits.fits_hdu
+```
+
+Each exits 1 with its exact reason code and a precise question, and writes no config/result. The first asks which timezone interprets the naive synthetic beam log; the second asks the capacity meaning; the third asks which image HDU is intended in the ambiguous FITS input. Each required omission clears the corresponding actual core setting and executes native read-only readiness. Optional choices or declarations already established by trusted metadata may remain valid when omitted; unknown quantity/calibration is allowed for basic image-only work. Do not fill a missing scientific choice from filenames, numerical trends or the known-answer file.
+
+Movies are off unless requested. For a time series, append `--video` to `run`. Its record reports not requested, generated, unavailable because FFmpeg is missing, or explicitly inapplicable to a single cube or processing-only ex-situ recipe. A requested unavailable movie makes delivery incomplete and the command exits 1; numerical/figure/report products and the record are retained. Keep any generated movie and its timing audit with the report; PDF links open an external file.
+
+Finish by opening the actual representative figure and rendering PDF page 1. Check units, support warnings and readable axes/labels. Deliver supported observations, limitations and links. Do not make material/causal claims or count image frames as independent cells.
+
+## Public CLI and Python operations
+
+For v3 beam-active correction, raw sample and reference paths share own-dose
+normalization `f_i=D_i/D0`, with D0 the dose in a reference minute computed from the
+same selected reference-image windows. Pass the same variant, reference subfolder
+and `n_tpx_per_image` grouping to direct Python reference planning/loading and
+sample execution. Shared preparation uses the same contract. The fixed 60 s scale
+is separate from acquisition nominal/planned/inferred metadata; do not invent a
+new planned duration or use free-text compatibility to bypass a dose failure.
+
+Here, raw sample/reference inputs are uncorrected reconstructed images. V3 reads
+their windows from durable JSON metadata independently of raw TPX3 payloads:
+`tpx3_exposure_manifest.json` is preferred; supported `acquisition.json` or
+`experiment.json` run envelopes retain their declared timing class. Raw TPX3 files
+are not required for metadata-backed v3 processing. V3 has no filesystem-mtime
+fallback; missing or invalid timing blocks intensity correction. Accepted
+estimated windows remain estimated and the correction remains conditional on
+them; see the [timing limits](glossary.md#timing-and-group-binding-limits).
+
+For active v3 `run_operando_pipeline`, omitting `reference_beamhistory_path` with
+a raw `reference_dir` uses the selected sample beam history. An explicit reference
+history is retained; an explicit target must agree with that reference inventory.
+The lower-level `intensity_correct_experiment` requires a validated
+selected-reference/prepared `dose_normalization` basis when given a reference
+array; an arbitrary ndarray cannot establish its own normalization provenance.
+In v3, disabled corrections, `beam_enabled=False`, or no sample history with the
+flag unset leave reference counts unnormalized even if a reference-only history
+is configured. `beam_enabled=True` without a sample history blocks explicitly.
+
+Prepared reuse requires its verified image/validity-bound structured sidecar and
+recorded source/window/factor/reference evidence. Original sources may be archived;
+their identities and availability limitation remain recorded. Rebuild an old or
+incompatible OB/BG explicitly under a new Preparation name, and select a new
+Analysis name when a previous result destination conflicts. Do not delete old
+files, silently convert a prepared array, or rerun into an invalidated completion.
+
+For v3 shared preparation, an existing recognized background cache with invalid
+normalization/validity metadata or contributor inventory is an error, not an
+absent cache. Stop before rebuilding into that destination; use a new Preparation
+name. Cached contributor counts come from the validated successful-source list.
+For beam-active batches, ordinary completed and incomplete resume checks bind
+each row's effective prepared reference/BG bytes and sidecars, including row
+overrides. A changed BG at the same path invalidates reuse and preserves prior
+results; use a new Analysis name. Unchanged valid inputs still resume. Earlier
+beam-disabled incomplete publications retain their historical inventory shape;
+active consumers continue to retain inherited failed-background evidence.
+
+Completion uses the admitted prepared OB/BG basis, corroborated against consumed
+source records and published dependency hashes; it must not re-label completed
+work using replacement bytes observed later. A late dependency conflict fails
+completion/reuse. Keep prepared files stable for the entire operation. These
+checks are not a general filesystem lock against other writers. A new Analysis
+name is required for changed inputs, including beam-disabled v3 reruns: existing
+publication recipes, the prospective BG/image-processing chain and available
+dependency hashes are checked before correction or subtraction writes. For a
+present bound sample, its `.validity.npz` companion path must agree with published
+dependency records in presence and content. Enabling BG on a published no-BG
+result or changing its image-processing settings requires a new Analysis name.
+Upstream reruns preserve manifest-bound config/recipe files until successful
+republication.
+
+Historical partial publications without hashes
+for failed sources can resume only when a read-only source check reproduces the
+recorded failure code and message. This check only reads the TIFF and pixel states
+and tests source-pixel validity; it does not repeat reference correction.
+Unproved failures, including reference-dependent conditions, stop with
+`DOSE_OUTPUT_CONFLICT`; use a new Analysis name. This does
+not establish byte identity for an unrecorded failed payload. Conflicts detected
+at preflight or before a row starts can abort the batch; inspect its status before
+resuming with a new Analysis name.
+
+Completed results written by the pre-exposure-normalization producer retain
+unchanged batch reuse, including its unused `None` reference-beam setting. This
+compatibility is matched per row against the saved recipe and completion hashes;
+it does not relax declared settings or change neighboring rows. An older partial
+publication can pass the guard but still fail republication because its dataset
+metadata identity differs. In the verified corrupt-source case its published
+images, config, recipes and manifest stay readable and unchanged, while processing
+metadata/logs refresh. Use a new Analysis name for that downstream compatibility
+limit; do not treat it as a successful resume.
+
+An empty string failure reason is valid in an otherwise consistent partial BG
+inventory; absent/non-string reasons remain malformed evidence.
+
+The guards do not cover every non-recipe input: changing naive acquisition
+timezone/DST interpretation can change corrected-image time tags. Use a new
+Analysis name for those changes; an unchanged recipe is not proof of safety.
+
+There is also a pre-existing beam-active upstream-rerun limitation: changed image
+settings followed by corrections alone can replace a published config snapshot
+and make the existing result unreadable. This includes a corrections-only batch
+over a standalone publication without a matching completion record. Use a new
+Analysis name instead; the snapshot-preservation repair above covers beam-disabled
+v3 publications only.
+
+Beam-disabled/legacy processing retains its previous arithmetic and pre-contract
+compatibility rules. Beam-only outputs use **counts per reference-minute dose**;
+explicit image thresholds/ranges are preserved and need review for that scale.
+
+A source template is a starting point. The main processing INI remains in the proposal's analysis area; `processing/config_used.ini` is generated evidence. A visualization profile's `settings.ini` is independently editable. Do not edit all three to resume one task.
+
+```sh
+python -m lumacam_pipeline --config MAIN.ini inspect
+python -m lumacam_pipeline --config MAIN.ini process --validate-only --sections project corrections background images average
+python -m lumacam_pipeline --config MAIN.ini process --sections project corrections background images average
+python -m lumacam_pipeline --config MAIN.ini process-batch --experiments exp003_sample_A exp004_sample_B --validate-only
+```
+
+The batch command expects the main config's declared reference/BG preparation. For shared preparation, use the tested public Python API explicitly (the synthetic `run` command uses this same API):
+
+```python
+from lumacam_pipeline.batch import prepare_shared_ob_background, run_batch
+from lumacam_pipeline.config import load_config
+from lumacam_pipeline.paths import resolve_config_paths
+
+preset, values = load_config("MAIN.ini")
+values = resolve_config_paths(values, "MAIN.ini", role="processing")
+prepared = prepare_shared_ob_background(
+    values["project"]["data_path"], "DECLARED_OB", "DECLARED_BG",
+    preset=preset, config=values, prepare_background=True,
+)
+values["corrections"].update(reference_input_mode="prepared",
+    prepared_reference_path=str(prepared.prepared_reference_path))
+values["background"]["background_path"] = str(prepared.prepared_background_path)
+summary = run_batch(values["project"]["data_path"], ["DECLARED_SAMPLE"],
+    preset=preset, config=values, sections=("corrections", "background", "images", "average"))
+```
+
+For first-frame BG, explicitly choose `background.source_mode="first_frames"`, declare `background.n_images`, and call shared preparation with `prepare_background=False`. First N refers to the discovered selection, including genuine zeros. The verified loss-after-selection case retains the failed slot without substituting a later acquisition; it does not establish the selection when a file was already absent at discovery. Review all ready/failed/incomplete statuses and reports.
+
+For active v3, a missing selected sample stays a failed, noncontributing slot
+with a null observed payload SHA. Supported timing/dose and any planned factor
+remain distinct from an applied correction. Strict publication fails; explicit
+`allow_partial` can publish only the successful subset with incomplete status,
+without waiving missing window evidence. A missing selected reference instead
+blocks with `DOSE_REFERENCE_SOURCE_MISSING`: restore its source or explicitly
+select a new reference/preparation. This differs from a present but undecodable
+reference with valid byte/window evidence, and from portable reuse of an already
+verified prepared artifact whose originals were subsequently archived.
+
+An explicitly selected shared-BG slot that becomes unavailable is a sample-like
+failed contributor, not a missing reference. A supported subset can form an
+incomplete BG only with both `corrections.allow_partial` and
+`background.allow_partial` explicitly enabled. Otherwise, a selected BG payload
+lost after discovery blocks before shared preparation writes. A selected slot
+lost after selection remains failed; no successful sources still blocks
+preparation. Saved BG counts distinguish successful contributors from the full
+selected source inventory. Every sample row using an incomplete shared BG stays
+incomplete, even when all its own payloads and subtraction steps succeed; the
+inherited BG failure inventory is retained.
+
+Batch validation still probes the first selected source for its image shape. An
+unreadable first source can therefore block the batch even with partial permission.
+
+On the active own-dose path, `CORRECTION_DTYPE_RANGE` and integer-output
+`CORRECTION_DTYPE_INVALID` are whole-job failures, including with partial
+permission. They cannot discard bright frames or create an empty successful
+publication. In a batch, `CORRECTION_DTYPE_INVALID` during preflight aborts the
+whole batch before row execution. Choose a supported floating dtype with
+sufficient range in a new named result. Review the failed inventory and existing
+files before another attempt. Successful publication can be reused only
+with an unchanged verified execution identity; partial results retain their
+incomplete status. Ordinary resume of the same unchanged batch retains a verified
+partial row with its local and inherited failed-slot inventory and incomplete
+status while the remaining rows continue. Each row consuming an incomplete BG
+also remains incomplete. Retained rows are not retried or relabelled completed.
+Restoring a failed payload to different bytes changes the execution. Unknown,
+changed or strict-failed destinations remain preserved. Result directory
+conflicts require a new **Analysis name**; shared preparation/work directory
+conflicts require a new **Preparation name** at the
+reported path. Changing only the Analysis name does not change that shared
+destination. There is no automatic retry subsystem. A receipt alone does not
+authorize replacing existing artifacts.
+
+Active-v3 processing batches use a conservative **whole-batch-recipe** rule. A
+config or section change that alters that effective recipe identity needs a new
+**Analysis name**, even if the correction execution alone is unchanged. This
+includes adding sections, changing collection/report/plot settings submitted in
+the batch recipe, and changing first-N BG selection. A new batch name does not
+bypass an existing Analysis identity. Existing GUI/effective-setting equivalences
+and verified completed-row relocation remain supported. Conflict diagnostics
+identify the experiment and result directory; execution preflight also logs
+recipe errors.
+Dose gates use each row's effective correction settings, including overrides.
+An override does not convert or prepare shared inputs for another correction
+mode; an incompatible prepared basis still blocks.
+
+Standalone visualization/profile actions and `report` refresh use existing
+processed products through their own workflows. Changing figures or refreshing a
+report through those actions does not resubmit a changed processing batch or
+authorize upstream processing.
+
+A standalone report refresh preserves unchanged partial-row resume. Its receipt
+excludes regenerable result-root `overview.md`, `overview.pdf`,
+`report_evidence.json`, `report_delivery.json` and `report_assets/` copies.
+Scientific frames, support files, manifests and config snapshots remain bound;
+changing those artifacts still blocks reuse.
+
+Analysis commands use already-processed inputs. The selected visualization INI declares `input.path`. Use either that INI or an explicit `visualize --input` command, not both:
+
+```sh
+python -m lumacam_pipeline --config PROFILE_OR_TEMPLATE.ini visualize --profile review --validate-only --sections image_measurements selection image_plot csv_export
+python -m lumacam_pipeline --config PROFILE_OR_TEMPLATE.ini visualize --profile review --sections image_measurements selection image_plot csv_export
+python -m lumacam_pipeline report --input RESULT_OR_PROFILE
+```
+
+`report` reads saved products; it does not rerun corrections or measurements. A processing-only report does not authorize a new analysis. If an action fails or the report is missing, retain successful numerical evidence and report the separate incomplete delivery.
+
+To subtract an already-prepared background into a new named result, use `derive-background` only after verifying that sample and background share the quantity, units and normalization basis:
+
+```sh
+python -m lumacam_pipeline derive-background --input RESULT --background BG.tiff --output NEW_RESULT --name EXPERIMENT --product-variant signed --background-basis "DESCRIPTION_OF_VERIFIED_COMPATIBLE_BASIS"
+```
+
+Replace the basis placeholder with the actual supported declaration; do not use it to bypass missing evidence. A JSON object with `compatible=true`, matching `quantity_kind`/`unit`, and nonblank `basis` is also accepted. The CLI preserves the published source quantity and incomplete inventory. `--unit` checks compatibility; it cannot turn a ratio into thickness. Missing basis or contradictory units block before output writes.
+
+## Paths and relocation
+
+- Processing `project.data_path` is relative to its INI. Correction/reference/BG/beam paths are relative to the resolved proposal root, unless explicitly absolute.
+- Visualization input, EC, reconstructed ToF and external output paths are relative to the saved INI/profile directory, unless explicitly absolute.
+- Published manifest paths and support sidecars are relative to the published result root. Copy them together.
+- A foreign Windows drive or POSIX absolute root requires an explicit previewed relocation mapping. Do not reinterpret it, rename data, or substitute another reference silently. Use the package's relocation preview/apply interface; keep the backup and review resolved paths before running.
+
+For example, a reviewed JSON mapping can be previewed and then applied explicitly:
+
+```sh
+python -m lumacam_pipeline --config COPIED.ini relocate-config --mapping reviewed_paths.json
+python -m lumacam_pipeline --config COPIED.ini relocate-config --mapping reviewed_paths.json --apply
+```
+
+The public `lumacam_pipeline.paths.path_catalog()` API lists machine-readable path scopes. Keep the automatically retained config backup.
+
+Verified relocation of completed batch rows uses each row's experiment-specific
+products, including its average when selected. Incomplete batch rows are admitted
+only by the unchanged ordinary resume checks, including the paths in their job
+identity; relocated incomplete batch reuse is not supported by this evidence.
+
+An incomplete BG artifact's execution identity can remain portable when its
+ordered success/failure slots, available bytes, windows/doses, settings and
+image/support content still match. Full paths and failure messages remain
+provenance; a new storage root or diagnostic wording alone does not change that
+content identity. This does not establish relocated incomplete batch resume.
+Changed payloads or failed-slot membership remain conflicts, not permission to
+retry a different execution.
+
+A relative path is a storage rule, not a scientific declaration. It cannot establish calibration, source timezone, count/window identity, capacity semantics or electrode geometry.
+
+Published source/reference/BG content identities travel with the result. A copied standalone result can be analysed while original upstream files are archived elsewhere; the report identifies unavailable originals and retains their hashes. Changed reachable bytes make the corresponding evidence stale. Keep required in-result provenance, especially generated BG and validity files, beside the published frames.
+
+## Decision rules for agents
+
+Metadata-derived: verify explicit offsets, exact inventory, bound exposure windows and trusted calibration/quantity metadata. Suggest-only: possible references, geometry, cadence and capacity behavior. User-required when not established: applicable timezones/DST, supported beam interval and compatible intensity-unit basis, OB/BG assignment, informed legacy count/window attestation, calibration, capacity rules, area/threshold and permission for partial publication. Approved versioned defaults remain visible settings, not an agent invention.
+
+A legacy attestation requires actual reduction-history evidence that the selected TIFF contains the stated included/excluded records. If unavailable, ask for that evidence and offer actions not requiring the correction. Beam sampling cadence alone does not establish compatible intensity units or authorize a rescaling.
+
+Inspect the correction message and saved `timing_summary` alongside per-frame
+windows. Estimated, run-envelope, unknown or mixed timing makes the result
+conditional on those recorded windows. For legacy multi-TIFF inputs, confirm the
+configured grouping and short final group against reduction history; attestation
+does not independently verify their positional assignment. See the
+[timing and group-binding limits](glossary.md#timing-and-group-binding-limits) for
+the hypothetical overhead and reference-weight sensitivity examples.
+
+
+## Bounded beam-history disruptions in processed results
+
+`timing.beam_gap_policy = bounded_hold` is opt-in and requires explicitly selected
+`beam_max_interval_seconds` and `beam_gap_hold_seconds`. Each full abnormal beam-log
+interval and the total overlap with an image's count-contributing windows must
+satisfy the declared hold budget. Exposure outside the recorded log is an error.
+Missing history does not establish physical beam stoppage or camera failure.
+
+A readable sample rejected only by that rule retains its acquisition slot as a
+black TIFF with no quantitative support. Keep its `.validity.npz`, normalization
+metadata and published manifest together. Missing or changed required masks and
+audits fail reopening. ROI values are missing; temporal means count only eligible
+contributors and retain the reason and source membership. A black placeholder
+contributes neither a zero value nor an extra denominator. Disrupted selected
+reference or background sources block preparation.
+
+In an analysis profile, `visualization.beam_disruption_annotation_seconds` is an
+independent optional display setting. Leave it blank/unset for existing profiles;
+set an explicit finite nonnegative duration in seconds to enable annotations
+(zero displays all positive-duration events). It changes no doses, pixel masks or
+measurements. Full beam-history intervals are deduplicated and touching intervals
+of the same class are merged before the duration comparison. Their clipped
+exposure overlaps and frame membership remain in the saved evidence. Invalid
+measurements always break curves, including when their annotations are hidden.
+
+Saved profiles recover beam events from portable processed products without the
+original beam log. Measurement/event CSVs expose interval types, timing confidence,
+reasons and the selected display threshold. Missing-image cadence gaps remain
+separate inferred acquisition gaps; point timestamps do not establish exact
+outage boundaries. Review both supported-frame counts and placeholder counts.

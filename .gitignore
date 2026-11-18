@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.venv/
+.ipynb_checkpoints/
+.workflow1/
+.pytest_cache/
+matplotlib_cache/

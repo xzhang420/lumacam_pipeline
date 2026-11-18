@@ -1,0 +1,16 @@
+{
+  "excluded_records": [],
+  "included_records": [
+    "None"
+  ],
+  "included_windows": [
+    {
+      "end_unix_ns": 1767225636000000000,
+      "file_name": null,
+      "start_unix_ns": 1767225632000000000
+    }
+  ],
+  "schema": "lumacam-count-window-binding",
+  "schema_version": 1,
+  "source_sha256": "a1806126fb7ad452240604f6b4af30454d746b4412a1b328692d9b52e7e045cb"
+}
