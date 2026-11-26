@@ -9,8 +9,7 @@ Read [README.md](README.md), then the matching recipe in [docs/runbook.md](docs/
 For requests to run LumaCam/NCI data, automatically follow
 [the data-run workflow](docs/data-run-workflow.md): infer **processing only**,
 **analysis/visualization only**, or **both**, and select only the requested actions.
-The optional `$lumacam-data-run` skill adds discovery and model orchestration;
-these repository instructions remain sufficient without it. For ordinary usage
+Agents with repository skill support can also discover the [bundled run skill](.agents/skills/lumacam-data-run/SKILL.md). For ordinary usage
 questions, explain the relevant behavior without starting a run.
 
 1. Identify the requested stage. Reduction reconstructs raw detector events outside this package. Processing corrects reconstructed images. Analysis/visualization measures existing processed products. An analysis request authorizes no reduction or correction rerun.

@@ -2,8 +2,7 @@
 
 This is the portable operating workflow for humans and AI agents using the
 existing pipeline. It works without a private skill, previous chat or particular
-AI provider. The optional `lumacam-data-run` skill selects this workflow from
-ordinary NCI/LumaCam requests and can assign different models to different tasks.
+AI provider. The [bundled run skill](../.agents/skills/lumacam-data-run/SKILL.md) points agents here for ordinary NCI/LumaCam requests.
 It is an agent procedure, not an installed background watcher.
 
 ## Choose the requested scope
@@ -59,7 +58,7 @@ corrections or reduction. Raw TPX3 reduction belongs to measurement-control tool
    A partial output is not complete success. In both mode, pass the exact verified
    processing result to analysis, retaining its manifest identity.
 6. **Interpret and deliver.** For scientific interpretation, follow the
-   [Gemini literature research step](#gemini-literature-research-for-scientific-interpretation)
+   [literature research step](#literature-research-for-scientific-interpretation)
    before writing conclusions. Use the applicable report rules below. Routine
    execution continues through validation and reporting within the approved
    scope; no extra approval is required for each experiment. Ask for genuinely
@@ -123,27 +122,20 @@ missing manifests or changed identities leave the affected result unverified.
 Current processing commands return exit 3 for partial output; older versions may
 return 0. Always inspect the inventories in either case.
 
-## Gemini literature research for scientific interpretation
+## Literature research for scientific interpretation
 
-After checking the measurements, support masks and figures, use **Gemini Deep
-Research by default** when the user asks what a result means, how cells differ
-scientifically, or how a finding compares with published work. Perform the search
-before drafting conclusions. Processing/QC, numerical exports, plots and videos
-alone skip this step. Respect an explicit opt-out. Astra may also skip a new
-search if a verified comparison already answers the question or if literature
-cannot resolve it. Record the reason. An explicit request for a literature
-comparison still needs an answer or a documented access or evidence gap.
+When the user asks what a finding means, how cells differ scientifically, or how
+results compare with published work, check the literature before drawing
+conclusions. Respect a request to use only local evidence. Processing, numerical
+exports and plotting alone can proceed directly. Reuse a verified comparison
+when it already answers the question.
 
-1. Use the signed-in Gemini subscription app, select **Deep Research**, submit a
-   public question about the method and phenomenon, and retrieve the finished
-   report and primary-source links. Ask for contrary findings and alternative
-   explanations as well as comparable results. Keep proposal identifiers, images,
-   unpublished values and distinctive private details local. Reuse authorization
-   for the public question and included quota. If answering would require sharing
-   private material or spending extra credits, obtain scope for that first.
-   The billed API requires separate authorization. If Deep Research is unavailable,
-   record the gap and finish the supported local interpretation.
-2. Astra opens the original papers and checks the cited figure, table or methods
+1. Use an available literature search tool to find primary sources on the
+   method and phenomenon, including contrary findings. Keep proposal identifiers,
+   images and unpublished values local. Obtain authorization for any paid
+   service or external sharing of private material. If relevant sources are
+   unavailable, record the gap and finish the supported local interpretation.
+2. Open the original papers and check the cited figure, table or methods
    section. For each comparison, match the observable, units, calibration and
    uncertainty. Check sample chemistry, imaging geometry and resolution, and
    cycling state or exposure where relevant. Compare magnitudes only when their
@@ -197,52 +189,8 @@ clipping and agreement with saved numerical tables. Report observations separate
 from hypotheses; contrast alone does not identify material or establish cause.
 Finish in chat with findings, important limitations and working result links.
 
-## Optional model orchestration
+## Running with one or more agents
 
-These are configurable defaults, not required dependencies of the pipeline:
-
-| Task | Codex model family | Requested reasoning effort |
-| --- | --- | --- |
-| Plan scientific choices and interpret results | Astra | High |
-| Execute recipes and check numerical outputs | Sol | High |
-| Inspect rendered images, figures and PDFs | Terra | High |
-| Resolve difficult scientific interpretation | Astra | Extra High when warranted |
-
-Before assigning work, resolve the newest version **within each needed family**
-that the current client advertises at the requested effort. Compare numeric
-version components. Honor an explicit user choice. Check the native picker or
-the configured CLI catalog (`codex debug models`). When the multi-agent skill
-is installed, its `scripts/orchestrate.py models` command performs this lookup.
-Use the entry matching the role and effort (Terra High is in its higher table).
-If a named role or the parent chat is pinned to an older version, select the
-resolved model explicitly in a fresh context when supported. Distinguish the
-requested model from runtime-confirmed identity. If no match can launch, disclose
-the limitation and honor any exact-model requirement.
-
-For an authorized external plan or change review, request Claude Code's rolling
-`opus` alias at the selected review effort (High or Max). For an authorized
-Gemini subscription question, select Neon High for a focused counterexample or
-Carbon High for a difficult methodological question. Query `agy models` before a
-new handoff and choose the numerically newest listed High ID in that family.
-With the multi-agent skill installed, `scripts/orchestrate.py adviser-model
---model neon` (or `carbon`) performs this lookup without sending a packet.
-Honor an exact user pin and record the selector, requested ID or alias, and
-serving ID when reported in the run record. Reuse completed handoffs on resume.
-If a family is unavailable, record the gap. A new family, effort, billing route
-or broader sharing scope requires a separate decision. Routine data runs use
-native Codex roles. External consultation requires authorization covering the
-provider and packet, with included quota and credit fallback disabled for Gemini.
-The separately billed Deep Research API retains its explicit service ID.
-
-Use only needed roles. The coordinator can do a small task directly. With native
-delegation, assign exact inputs, decisions, expected outputs and file ownership;
-give read-only review work to a separate context. Never let two agents write the
-same result or main settings. Record actual model/effort when exposed by the
-runtime, distinguishing requested settings from unverified ones. Text instructions
-do not switch an active model. If a device has fewer models or no subagent support,
-disclose and use its available agent unless the user explicitly required a model.
-
-This workflow does not require a separate Claude review or another paid service.
-Provider/data-sharing authorization for a previous synthetic source review does
-not authorize sending real measurements to a new provider. Follow the user's
-chosen execution environment and existing authorization.
+One agent can complete the workflow. Follow the user's local preferences when
+choosing models or delegating tasks. If several agents participate, assign
+independent outputs to each writer and use read-only access for reviewers.

@@ -50,7 +50,7 @@ A report summarizes recorded computation. Check missing/invalid/imputed support,
 
 - [User manual](user_manual.md): controls, file layout and reopening.
 - [Runbook and executable recipes](docs/runbook.md): local commands for humans and agents.
-- [Flexible data-run workflow](docs/data-run-workflow.md): ask an agent for processing only, analysis/visualization only, or both; optional `$lumacam-data-run` orchestration.
+- Open this repository in your AI assistant and ask, for example, “Analyse the existing processed images for exp301 and make a PDF report.” Agents that support repository skills can discover [`$lumacam-data-run`](.agents/skills/lumacam-data-run/SKILL.md). Any agent can follow the [data-run workflow](docs/data-run-workflow.md).
 - [Glossary](docs/glossary.md): quantities, references, time, ROI and metrics.
 - [Compatibility and migration](docs/compatibility.md): intentional changes from 0.4.0.
 - [AGENTS.md](AGENTS.md): short routing instructions for a fresh local agent.

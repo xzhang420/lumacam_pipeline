@@ -1,4 +1,5 @@
 include README.md AGENTS.md user_manual.md
+include .agents/skills/lumacam-data-run/SKILL.md
 include lumacam_processing.ipynb lumacam_visualization.ipynb
 include setup_environment.py setup_ubuntu.sh setup_windows.cmd windows_smoke.py
 include launch_processing.sh launch_processing.cmd launch_visualization.sh launch_visualization.cmd
