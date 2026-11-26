@@ -1,6 +1,8 @@
 """Original-row beam means and operation-level notices, synthetic inputs only."""
+from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
+import csv
 from datetime import datetime, timedelta, timezone
 import hashlib
 from io import StringIO
@@ -11,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import warnings
 from zoneinfo import ZoneInfo
 
@@ -38,6 +41,18 @@ def window():
 
 def averaging_notices(records):
     return [row for row in records if issubclass(row.category, BeamDuplicateAveragingWarning)]
+
+
+def recorded_beam_rows(test, metadata_path):
+    metadata_path = Path(metadata_path)
+    summary = json.loads(metadata_path.read_text())['sections']['obint_correction']['extra']
+    test.assertEqual(summary['beam_log_path'], 'obint_beam_log.json.gz')
+    test.assertNotIn('beam_provenance', summary)
+    path = metadata_path.parent / summary['beam_log_path']
+    test.assertEqual(summary['beam_log_sha256'], hashlib.sha256(path.read_bytes()).hexdigest())
+    rows = data.load_obint_beam_log(path)
+    test.assertEqual(summary['beam_log_count'], len(rows))
+    return path, rows
 
 
 class BeamAveragingTests(unittest.TestCase):
@@ -288,8 +303,12 @@ class BeamAveragingTests(unittest.TestCase):
             outcome = session.run('background')
             self.assertEqual(outcome.state.value, 'completed', outcome.message)
             self.assertEqual(len(averaging_notices(caught)), 3)
-        metadata = json.loads((session.artifacts.require('results_dir')/'processing/processing_metadata.json').read_text())
-        provenance = metadata['sections']['obint_correction']['extra']['beam_provenance'][0]
+        result = session.artifacts.require('correction_result')
+        path, rows = recorded_beam_rows(self, result['metadata_path'])
+        self.assertEqual(Path(result['beam_log_path']), path)
+        self.assertFalse(path.with_name('obint_beam_log.csv').exists())
+        self.assertFalse(path.with_name('obint_beam_log_scalars.csv').exists())
+        provenance = rows[0]['beam_provenance']
         self.assertEqual((provenance['duplicate_policy'], provenance['averaged_timestamp_count'],
                           provenance['averaged_source_row_count'], provenance['raw_row_count']), ('arithmetic_mean_v1', 1, 3, 5))
         self.assertTrue(provenance['source_sha256'])
@@ -305,10 +324,84 @@ class BeamAveragingTests(unittest.TestCase):
         self.assertEqual(len(averaging_notices(caught)), 1)
         self.assertIn('3 original rows at 1 timestamp(s)', str(averaging_notices(caught)[0].message))
         for row in result.results:
-            metadata = json.loads((row.results_dir/'processing/processing_metadata.json').read_text())
-            provenance = metadata['sections']['obint_correction']['extra']['beam_provenance'][0]
+            _, rows = recorded_beam_rows(self, row.results_dir/'processing/processing_metadata.json')
+            provenance = rows[0]['beam_provenance']
             self.assertEqual((provenance['averaged_timestamp_count'], provenance['averaged_source_row_count'],
                               provenance['raw_row_count']), (1, 3, 5))
+
+    def test_many_native_frames_encode_bulk_shared_evidence_once(self):
+        from lumacam_pipeline import beam_log
+        from lumacam_pipeline.processing import create_processing_session
+
+        frame_count = 160
+        proposal, layout, sample, runs = make_markerless_proposal(self.root, values=(10.,) * frame_count)
+        for index, run in enumerate(runs):
+            metadata_path = layout/'metadata'/sample/run/'acquisition.json'
+            metadata = json.loads(metadata_path.read_text())
+            start = BASE + timedelta(seconds=2 * index)
+            metadata.update(started_at=start.isoformat(), ended_at=(start + timedelta(seconds=2)).isoformat())
+            metadata_path.write_text(json.dumps(metadata))
+        first = self.source('history/first.csv', [
+            ((BASE + timedelta(seconds=second)).isoformat(), 8 if second % 8 == 0 and second < 4096 else 10)
+            for second in range(4097)
+        ])
+        second = self.source('history/second.csv', [
+            ((BASE + timedelta(seconds=second)).isoformat(), 12) for second in range(0, 4096, 8)
+        ])
+        bulk_fields = ('source_parsing', 'duplicate_groups')
+        field_by_identity = {}
+        encoded = Counter()
+        shared_content = beam_log._shared_content
+        canonical_json = beam_log._canonical_json
+
+        def observe_common(provenance, *args, **kwargs):
+            for field in bulk_fields:
+                field_by_identity[id(provenance[field])] = field
+            return shared_content(provenance, *args, **kwargs)
+
+        def count_encodings(value):
+            field = field_by_identity.get(id(value))
+            if field is not None:
+                encoded[field] += 1
+            return canonical_json(value)
+
+        config = {
+            'project': {'data_path': str(proposal), 'variant': '3to1000', 'experiment': sample},
+            'corrections': {'enabled': True, 'beam_enabled': True, 'reference_enabled': False,
+                            'beamhistory_path': str(first.parent), 'reference_beam_integral_per_minute': 600.,
+                            'tpx_time': 2, 'n_tpx_per_image': 1},
+            'background': {'enabled': False},
+            'timing': {'beam_max_interval_seconds': 1,
+                       'count_window_attestation': 'Synthetic TIFFs represent exactly the supplied windows'},
+            'reports': {'enabled': False},
+        }
+        session = create_processing_session('exsitu', config)
+        with warnings.catch_warnings(), redirect_stdout(StringIO()):
+            warnings.simplefilter('ignore', BeamDuplicateAveragingWarning)
+            self.assertEqual(session.run('project').state.value, 'completed')
+            with patch.object(beam_log, '_shared_content', side_effect=observe_common), \
+                 patch.object(beam_log, '_canonical_json', side_effect=count_encodings):
+                outcome = session.run('corrections')
+            self.assertEqual(outcome.state.value, 'completed', outcome.message)
+        result = session.artifacts.require('correction_result')
+        path, rows = recorded_beam_rows(self, result['metadata_path'])
+        self.assertEqual(encoded, Counter(source_parsing=1, duplicate_groups=1))
+        self.assertEqual(Counter(field_by_identity.values()), encoded)
+        self.assertEqual(len(rows), frame_count)
+        packed = beam_log.read_compact_beam_log(path)
+        shared, = packed['shared_beam_provenance']
+        self.assertEqual(set(shared['source_sha256']), {str(first), str(second)})
+        self.assertEqual([len(source['timestamp_parsing']) for source in shared['source_parsing']], [4097, 512])
+        self.assertEqual(len(shared['duplicate_groups']), 512)
+        self.assertEqual(shared['raw_row_count'], 4609)
+        self.assertEqual([row['beam_provenance']['common_index'] for row in packed['frames']], [0] * frame_count)
+        for index, row in enumerate(rows):
+            self.assertEqual(row['time'], BASE + timedelta(seconds=2*index + 1))
+            self.assertEqual(row['total_beam_integral'], 20.)
+            self.assertEqual(row['relative_factor'], 1/30)
+            self.assertEqual(len(row['beam_provenance']['supporting_intervals']), 2)
+        for image in (result['successful_outputs'][0], result['successful_outputs'][-1]):
+            np.testing.assert_allclose(tifffile.imread(image), 300., rtol=1e-6)
 
     def test_real_shared_ob_bg_preparation_one_warning(self):
         from lumacam_pipeline.batch import prepare_shared_ob_background
@@ -379,20 +472,130 @@ class BeamAveragingTests(unittest.TestCase):
         source = self.source('timezone_folder/beam.csv', [
             ((BASE+timedelta(seconds=i)).isoformat(), value) for i, value in ((0, 4), (1, 6), (2, 100))])
         for index, clock_zone in enumerate((timezone.utc, ZoneInfo('Europe/Zurich'))):
-            with self.subTest(timezone=str(clock_zone)), redirect_stdout(StringIO()):
-                result = data.run_operando_pipeline(layout/'final'/experiments[0],
-                    beamhistory_path=source.parent, scientific_policy='v3', beam_timezone=clock_zone,
-                    reference_beam_integral_per_minute=600, tpx_time=2, n_tpx_per_image=1,
-                    file_filter='3to1000', beam_max_interval_seconds=1,
-                    count_window_attestation=config['timing']['count_window_attestation'],
-                    results_dir=self.root/f'timezone_output_{index}')
-            self.assertTrue(Path(result['metadata_path']).is_file())
-            metadata = json.loads(Path(result['metadata_path']).read_text())
-            provenance = metadata['sections']['obint_correction']['extra']['beam_provenance'][0]
-            self.assertEqual(provenance['source_timezone'], str(clock_zone))
-            self.assertEqual(provenance['source_parsing'][0]['source_timezone'], str(clock_zone))
-            self.assertEqual(provenance['averaged_timestamp_count'], 0)
-            np.testing.assert_allclose(tifffile.imread(result['successful_outputs'][0]), 600,rtol=1e-6,atol=1e-6)
+            with self.subTest(timezone=str(clock_zone)):
+                with redirect_stdout(StringIO()):
+                    result = data.run_operando_pipeline(layout/'final'/experiments[0],
+                        beamhistory_path=source.parent, scientific_policy='v3', beam_timezone=clock_zone,
+                        reference_beam_integral_per_minute=600, tpx_time=2, n_tpx_per_image=1,
+                        file_filter='3to1000', beam_max_interval_seconds=1,
+                        count_window_attestation=config['timing']['count_window_attestation'],
+                        results_dir=self.root/f'timezone_output_{index}')
+                self.assertTrue(Path(result['metadata_path']).is_file())
+                _, rows = recorded_beam_rows(self, result['metadata_path'])
+                provenance = rows[0]['beam_provenance']
+                self.assertEqual(provenance['source_timezone'], str(clock_zone))
+                self.assertEqual(provenance['source_parsing'][0]['source_timezone'], str(clock_zone))
+                self.assertEqual(provenance['averaged_timestamp_count'], 0)
+                np.testing.assert_allclose(tifffile.imread(result['successful_outputs'][0]), 600,rtol=1e-6,atol=1e-6)
+
+    def test_direct_scalar_inspection_retry_keeps_detailed_evidence_and_pixels(self):
+        _, layout, experiments, config = self.proposal_config()
+        sample_path = layout/'final'/experiments[0]
+        sample = next(path for path in sample_path.rglob('*.tiff') if 'sumAllRuns' not in path.name)
+        source_bytes = sample.read_bytes()
+        masked = np.zeros((6, 6), dtype=bool)
+        masked[0, 0] = True
+        source_mask = Path(str(sample) + '.validity.npz')
+        np.savez_compressed(source_mask, valid=~masked, imputed=np.zeros_like(masked), masked_out=masked)
+        mask_bytes = source_mask.read_bytes()
+        output_dir = self.root/'direct'
+        processing_dir = output_dir/'metadata'
+        options = {
+            'beamhistory_path': config['corrections']['beamhistory_path'],
+            'scientific_policy': 'v3', 'reference_beam_integral_per_minute': 600,
+            'tpx_time': 2, 'n_tpx_per_image': 1, 'file_filter': '3to1000',
+            'beam_max_interval_seconds': 1,
+            'count_window_attestation': config['timing']['count_window_attestation'],
+            'results_dir': output_dir, 'metadata_path': processing_dir/'science.json',
+        }
+        with warnings.catch_warnings(), redirect_stdout(StringIO()):
+            warnings.simplefilter('ignore', BeamDuplicateAveragingWarning)
+            result = data.run_operando_pipeline(sample_path, **options)
+            path, rows = recorded_beam_rows(self, result['metadata_path'])
+            compact_bytes = path.read_bytes()
+            historical_path = processing_dir/'obint_beam_log.csv'
+            historical_bytes = b'filename,total_beam_integral\nsaved.tiff,123\n'
+            historical_path.write_bytes(historical_bytes)
+            retry = data.run_operando_pipeline(sample_path, compact_beam_log=False, **options)
+        self.assertEqual(path, processing_dir/'obint_beam_log.json.gz')
+        self.assertEqual(Path(result['beam_log_path']), path)
+        self.assertEqual(Path(retry['beam_log_path']), path)
+        self.assertEqual(path.read_bytes(), compact_bytes)
+        self.assertIsNone(result['beam_log_scalar_path'])
+        scalar_path = Path(retry['beam_log_scalar_path'])
+        self.assertEqual(scalar_path, processing_dir/'obint_beam_log_scalars.csv')
+        with scalar_path.open(newline='') as handle:
+            inspected, = csv.DictReader(handle)
+        self.assertEqual(float(inspected['relative_factor']), 1/60)
+        self.assertEqual(float(inspected['total_beam_integral']), 10.)
+        self.assertEqual(inspected['corrected_filename'], rows[0]['corrected_filename'])
+        for nested in ('beam_provenance', 'exposure_windows', 'tpx3_beam_integrals_json'):
+            self.assertIn(nested, rows[0])
+            self.assertNotIn(nested, inspected)
+        self.assertEqual(historical_path.read_bytes(), historical_bytes)
+        self.assertEqual(sample.read_bytes(), source_bytes)
+        self.assertEqual(source_mask.read_bytes(), mask_bytes)
+        for corrected in (result, retry):
+            image_path, = corrected['successful_outputs']
+            pixels = tifffile.imread(image_path)
+            self.assertTrue(np.isnan(pixels[0, 0]))
+            np.testing.assert_allclose(pixels[~masked], 600., rtol=1e-6)
+            with np.load(image_path + '.validity.npz', allow_pickle=False) as masks:
+                np.testing.assert_array_equal(masks['valid'], ~masked)
+                np.testing.assert_array_equal(masks['masked_out'], masked)
+                np.testing.assert_array_equal(masks['imputed'], np.zeros_like(masked))
+
+    def test_published_log_conflict_preserves_the_bound_evidence(self):
+        from lumacam_pipeline.handover import MANIFEST
+        from lumacam_pipeline.processing import create_processing_session
+
+        _, _, _, config = self.proposal_config()
+        config['background']['enabled'] = False
+        session = create_processing_session('exsitu', config)
+        with warnings.catch_warnings(), redirect_stdout(StringIO()):
+            warnings.simplefilter('ignore', BeamDuplicateAveragingWarning)
+            for section in ('project', 'corrections', 'images'):
+                outcome = session.run(section)
+                self.assertEqual(outcome.state.value, 'completed', outcome.message)
+            result = session.artifacts.require('correction_result')
+            metadata_path = Path(result['metadata_path'])
+            log_path, _ = recorded_beam_rows(self, metadata_path)
+            self.assertEqual(result['beam_log_sha256'], hashlib.sha256(log_path.read_bytes()).hexdigest())
+            self.assertEqual(result['beam_log_count'], 1)
+            manifest = session.artifacts.require('results_dir')/MANIFEST
+            self.assertTrue(manifest.is_file())
+            log_bytes = log_path.read_bytes()
+            session.artifacts.put('compact_beam_log', False, 'test')
+            outcome = session.run('corrections')
+            self.assertEqual(outcome.state.value, 'completed', outcome.message)
+            self.assertEqual(log_path.read_bytes(), log_bytes)
+            scalar = Path(session.artifacts.require('correction_result')['beam_log_scalar_path'])
+            self.assertEqual(scalar, log_path.with_name('obint_beam_log_scalars.csv'))
+            self.assertTrue(scalar.is_file())
+            published = {path: path.read_bytes() for path in (log_path, metadata_path, manifest)}
+            correct = data.intensity_correct_experiment
+
+            def different_log(*args, **kwargs):
+                corrected = correct(*args, **kwargs)
+                corrected['beam_log'][0]['additional_evidence'] = 'synthetic divergent detail'
+                return corrected
+
+            with patch.object(data, 'intensity_correct_experiment', side_effect=different_log):
+                outcome = session.run('corrections')
+            self.assertEqual(outcome.state.value, 'failed', outcome.message)
+            self.assertIn('DOSE_OUTPUT_CONFLICT', outcome.message)
+            for path, previous_bytes in published.items():
+                self.assertEqual(path.read_bytes(), previous_bytes, str(path))
+
+            log_path.write_bytes(b'truncated synthetic observation')
+            with patch.object(data, 'intensity_correct_experiment') as correction:
+                outcome = session.run('corrections')
+            self.assertEqual(outcome.state.value, 'failed', outcome.message)
+            self.assertIn('Recorded beam correction log missing or changed', outcome.message)
+            correction.assert_not_called()
+            self.assertEqual(log_path.read_bytes(), b'truncated synthetic observation')
+            self.assertEqual(metadata_path.read_bytes(), published[metadata_path])
+            self.assertEqual(manifest.read_bytes(), published[manifest])
 
     def test_legacy_overlap_warning_retains_call_site_and_module_filter(self):
         self.source('legacy/a.csv', [(BASE.isoformat(), 2)])
@@ -429,6 +632,13 @@ class BeamAveragingTests(unittest.TestCase):
                 result = main(arguments)
             self.assertEqual(result, 0, output.getvalue())
             self.assertEqual(len(averaging_notices(caught)), 1, command)
+            directories = [proposal/'analysis'/experiments[0]/'3to1000']
+            if command == 'process-batch':
+                directories = [Path(row['result_dir']) for row in json.loads(output.getvalue())['experiments']]
+            for directory in directories:
+                path, _ = recorded_beam_rows(self, directory/'processing/processing_metadata.json')
+                self.assertFalse(path.with_name('obint_beam_log.csv').exists())
+                self.assertFalse(path.with_name('obint_beam_log_scalars.csv').exists())
 
     def test_cli_import_and_doctor_remain_available_without_scientific_imports(self):
         script = '''import sys

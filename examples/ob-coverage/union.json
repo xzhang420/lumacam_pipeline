@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "mode": "union",
+  "grid_shape": [
+    242,
+    258
+  ],
+  "registration_evidence": "All arrays use unchanged native detector columns and rows.",
+  "primary": {
+    "acquisition_id": "first",
+    "circle": {
+      "x": 124.0,
+      "y": 115.0,
+      "radius": 86.0
+    },
+    "guard_px": 1.0,
+    "filter_radius_px": 0.0,
+    "edge_evidence": "Synthetic point samples with a one-pixel guard.",
+    "basis_id": "same foil response on the same dose and detector scale"
+  },
+  "target": {
+    "circle": {
+      "x": 130.0,
+      "y": 117.0,
+      "radius": 114.0
+    }
+  },
+  "additional": [
+    {
+      "acquisition_id": "shifted",
+      "circle": {
+        "x": 159.0,
+        "y": 133.0,
+        "radius": 86.0
+      },
+      "guard_px": 1.0,
+      "filter_radius_px": 0.0,
+      "edge_evidence": "Synthetic point samples with a one-pixel guard.",
+      "basis_id": "same foil response on the same dose and detector scale",
+      "source_dir": "shifted",
+      "equivalence_evidence": "Known same reference material, optics, detector and illumination.",
+      "component_moved": "Reference foil only",
+      "cell_opened_or_reclamped": false
+    }
+  ],
+  "overlap": {
+    "block_y": 3,
+    "block_x": 3,
+    "buffer_px": 2,
+    "min_overlap_pixels": 500,
+    "min_blocks": 30,
+    "equivalence_margin": 0.032,
+    "dose_relative_uncertainty": 0.001,
+    "max_directional_residual": 0.024,
+    "confidence": 0.95,
+    "resamples": 400,
+    "seed": 173,
+    "reference_uniformity_evidence": "Spectrally matched synthetic foil on both placements."
+  }
+}

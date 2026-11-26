@@ -16,6 +16,14 @@ from contextlib import redirect_stdout
 import sys
 
 
+def _publication(path):
+    """Capture the exact manifest for handoff when an action published images."""
+    if not path or not Path(path).is_file():
+        return None
+    from .handover import file_digest
+    return {"path": str(path), "sha256": file_digest(path)}
+
+
 def _parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", help="INI file with one section per heading")
@@ -64,6 +72,7 @@ def _parser():
     process.add_argument("--validate-only", action="store_true", help="Inspect selected inputs without processing")
     render = subparsers.add_parser("visualize", help="Analyze or render processed TIFF/FITS images")
     render.add_argument("--input", help="Experiment result directory, manifest, or TIFF/FITS folder/file")
+    render.add_argument("--require-complete-manifest", metavar="SHA256", help="Bind analysis to an exact complete processing publication.")
     render.add_argument("--profile", default=None, help="Named output profile; saved profile is retained when omitted")
     render.add_argument("--output-root")
     render.add_argument("--validate-only", action="store_true", help="Read-only action readiness JSON")
@@ -71,7 +80,12 @@ def _parser():
     render.add_argument("--sections", nargs="+", default=["selection", "image_plot"])
     render.add_argument("--set", action="append", default=[], metavar="SECTION.KEY=VALUE",
                         help="Override a setting; JSON numbers/booleans/lists/objects are accepted")
+    exsitu = subparsers.add_parser("exsitu", help="Analyze existing ex situ sample TIFFs from a recipe")
+    exsitu.add_argument("--recipe", required=True, help="Ex situ analysis recipe JSON")
+    exsitu.add_argument("--output", required=True, help="Analysis output directory")
+    exsitu.add_argument("--validate-only", action="store_true", help="Validate the recipe and inputs without writing files")
     process_batch = subparsers.add_parser("process-batch", help="Run a processing-only batch")
+    process_batch.add_argument('--ob-recipes', metavar='JSON', help='Experiment to OB coverage recipe map; filenames inside are relative to this JSON.')
     process_batch.add_argument("--experiments", nargs="+", required=True)
     process_batch.add_argument("--sections", nargs="+")
     process_batch.add_argument("--replace-config-with-backup", action="store_true")
@@ -100,6 +114,13 @@ def _main(argv=None):
     if dependencies:
         print(json.dumps({'error':'DEPENDENCY_REQUIRED','message':'Numerical actions require the project local environment. Run python setup_environment.py --install, then use its launch scripts.', 'dependencies':dependencies},indent=2))
         return 1
+    if args.command == "exsitu":
+        from .exsitu_analysis import run_exsitu
+
+        with redirect_stdout(sys.stderr):
+            result = run_exsitu(args.recipe, args.output, validate_only=args.validate_only)
+        print(json.dumps(result, indent=2))
+        return 0 if result["status"] == ("ready" if args.validate_only else "complete") else 1
     from .batch import DEFAULT_BATCH_SECTIONS, run_batch, save_batch_plan, validate_batch
     from .presets import create_session
     if args.command == 'relocate-config':
@@ -215,9 +236,9 @@ def _main(argv=None):
                     saved.setdefault('visualization',{})['profile']=profile;saved.origins['visualization.profile']='cli_override'
                 if args.output_root is not None:
                     saved.setdefault('visualization',{})['output_root']=output;saved.origins['visualization.output_root']='cli_override'
-                report = preflight_visualization(preset=preset,config=saved,sections=args.sections,profile=profile,output_root=output,cube=saved.get("input",{}).get("cube",args.cube))
+                report = preflight_visualization(preset=preset,config=saved,sections=args.sections,profile=profile,output_root=output,cube=saved.get("input",{}).get("cube",args.cube), expected_manifest=args.require_complete_manifest)
             else:
-                report = preflight_visualization(args.input,preset=args.preset,config=values,sections=args.sections,profile=args.profile or "overview",output_root=args.output_root,cube=args.cube)
+                report = preflight_visualization(args.input,preset=args.preset,config=values,sections=args.sections,profile=args.profile or "overview",output_root=args.output_root,cube=args.cube, expected_manifest=args.require_complete_manifest)
             print(json.dumps(report,default=str,indent=2))
             return 0 if report["valid"] else 1
         if args.config:
@@ -246,6 +267,9 @@ def _main(argv=None):
             if hasattr(session.config,'origins'):
                 if args.profile is not None:session.config.origins['visualization.profile']='cli_override'
                 if args.output_root is not None:session.config.origins['visualization.output_root']='cli_override'
+        if args.require_complete_manifest is not None:
+            from .handover import require_complete_manifest
+            require_complete_manifest(session.artifacts.require("source_dataset"), args.require_complete_manifest)
         # Validate the complete explicit sequence before its first save/export.
         # Planned producer artifacts are simulated without running producers.
         for section in args.sections:
@@ -303,6 +327,8 @@ def _main(argv=None):
         from .processing import create_processing_session, PROCESSING_SECTIONS
         from .inspection import inspect_layout
         from .config import save_config
+        if args.command == 'process-batch' and args.ob_recipes:
+            config.setdefault('batch', {})['ob_recipe_map'] = str(Path(args.ob_recipes).expanduser().resolve())
         session = create_processing_session(preset, config)
         if args.sections is None:
             args.sections = ["project"] if args.command == "process" else []
@@ -316,7 +342,7 @@ def _main(argv=None):
         from .preflight import preflight_processing
         readiness = preflight_processing(preset,config,args.sections,
             experiments=args.experiments if args.command == "process-batch" else None)
-        if args.validate_only or not readiness["valid"]:
+        if not readiness["valid"] or (args.validate_only and args.command == "process"):
             print(json.dumps(readiness,default=str,indent=2))
             return 0 if readiness["valid"] else 1
         def save_main_config(target):
@@ -326,12 +352,24 @@ def _main(argv=None):
                 raise FileExistsError(f"CONFIG_EXISTS: {target}; load/resume it with --config, or use --replace-config-with-backup.")
             return save_config(target,preset,session.config,backup=target.exists() and not resumed,portable=True)
         if args.command == "process-batch":
-            with redirect_stdout(sys.stderr):
-                report = validate_batch(project["data_path"], args.experiments, preset=preset,
-                                        config=session.config, sections=args.sections)
+            try:
+                with redirect_stdout(sys.stderr):
+                    report = validate_batch(project["data_path"], args.experiments, preset=preset,
+                                            config=session.config, sections=args.sections)
+            except (ValueError, OSError) as exc:
+                readiness["valid"] = False
+                readiness["issues"].append({"code": getattr(exc, "code", "BATCH_ADMISSION_FAILED"),
+                                            "message": str(exc), "severity": "error"})
+                readiness["next_actions"].append(str(exc))
+                print(json.dumps(readiness, default=str, indent=2))
+                return 1
             if args.validate_only or not report.valid:
-                print(json.dumps({"valid": report.valid, "errors": report.common_errors,
-                                  "experiments": [asdict(row) for row in report.rows]}, default=str, indent=2))
+                readiness["valid"] = report.valid
+                readiness["batch_validation"] = {"common_errors": report.common_errors,
+                                                  "rows": [asdict(row) for row in report.rows]}
+                readiness["next_actions"].extend(report.common_errors)
+                readiness["next_actions"].extend(row.message for row in report.rows if not row.valid)
+                print(json.dumps(readiness, default=str, indent=2))
                 return 0 if report.valid else 1
             main_config = Path(report.proposal_root)
             from .proposal_paths import analysis_root_for_proposal
@@ -339,12 +377,19 @@ def _main(argv=None):
             with redirect_stdout(sys.stderr):
                 summary = run_batch(project["data_path"], args.experiments, preset=preset,
                                     config=session.config, sections=args.sections, batch_name=args.name)
+            from .handover import MANIFEST
+            publishes = bool(set(args.sections) & {"images", "average"})
             print(json.dumps({"failed": summary.failed_count,"incomplete_count":summary.incomplete_count,
                               "numerical_status":"failed" if summary.failed_count else "completed",
-                              "completeness":"incomplete" if summary.incomplete_count else "complete",
+                              "completeness":"complete" if summary.inventory_complete else "incomplete",
+                              "experiments":[{"experiment":row.experiment,"status":row.status,
+                                              "result_dir":str(row.results_dir),
+                                              "publication":_publication(row.results_dir / MANIFEST)
+                                              if publishes and row.status in {"completed","skipped","incomplete"} else None}
+                                             for row in summary.results],
                               "deliverable_status":"incomplete" if summary.report_error else "complete" if session.config.get('reports',{}).get('enabled',True) else "not_requested",
                               "status_path": str(summary.status_path),"report_error": summary.report_error}, indent=2))
-            return 1 if summary.failed_count or summary.report_error else 0
+            return summary.exit_code
         reports = []
         for section in args.sections:
             with redirect_stdout(sys.stderr):
@@ -356,10 +401,13 @@ def _main(argv=None):
                 save_main_config(Path(session.artifacts.require("analysis_root")) / "lumacam_pipeline.ini")
         inventory=session.artifacts.get('source_inventory') or {}
         print(json.dumps({"results": reports, "processed_dataset": str(session.artifacts.get("processed_dataset_path", "")),
+                          "publication": _publication(session.artifacts.get("processed_dataset_path")),
                           "numerical_status":"completed" if reports and all(row['state']=='completed' for row in reports) else "failed",
                           "completeness":inventory.get('status','unknown'),"source_inventory":inventory,
                           "deliverable_status":"incomplete" if any(row.get('report_status')=='incomplete' for row in reports) else "complete" if any(row.get('report_status')=='complete' for row in reports) else "not_requested"},default=str,indent=2))
-        return 0 if reports and all(row["state"] == "completed" and row.get("report_status") != "incomplete" for row in reports) else 1
+        if not reports or any(row["state"] != "completed" or row.get("report_status") == "incomplete" for row in reports):
+            return 1
+        return 3 if inventory.get("status") == "incomplete" else 0
     session = create_session(preset, config)
     if args.command == "status":
         print(json.dumps(session.summary(), indent=2))
@@ -404,7 +452,7 @@ def _main(argv=None):
         print(f"Batch status: {summary.status_path}")
         if summary.report_error:
             print(summary.report_error)
-        return 1 if summary.failed_count or summary.report_error else 0
+        return summary.exit_code
     exit_code = 0
     for section_id in args.sections:
         outcome = session.run(section_id)

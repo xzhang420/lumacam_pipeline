@@ -50,6 +50,9 @@ class ScientificControls:
         else:
             groups.append(('Input and metric decisions',[
                 self.choice('input.quantity_kind','Declared input quantity',QUANTITIES,'Trusted manifest metadata takes precedence. A filename or NCI mode is not a physical quantity.'),
+                self.choice('image_measurements.ob_support_policy','OB reference coverage for mean thickness',
+                            [('Measured coverage','measured'),('Include exploratory rim','include_exploratory')],
+                            'Shows which part of the sample has a measured reference. An accepted extrapolated rim is a separate exploratory estimate.'),
                 self.check('image_measurements.include_imputed','Include finite imputed pixels in metrics','Finite replacements remain flagged; invalid pixels are never filled automatically.'),
                 self.choice('image_measurements.zero_policy','Genuine zero-image policy',[('Valid zero with warning','valid'),('Explicit legacy zero invalid','legacy_zero_invalid')],'New results retain genuine zeros. Compatibility exclusions must stay explicit.'),
                 self.number('synchronization.tolerance_seconds','Nearest-time match tolerance (seconds)','Finite positive tolerance; unmatched or out-of-range observations remain missing.')]))

@@ -1,5 +1,7 @@
 # User manual
 
+In the visualization notebook, **Ex situ NCI → Ex situ sample analysis** compares multiple samples or variants and measures target resolution. [Instructions and recipe](docs/exsitu-analysis.md)
+
 Use [README.md](README.md) for setup and the three common tasks. This manual explains the controls and saved files. The [glossary](docs/glossary.md) defines the scientific quantities; the [runbook](docs/runbook.md) gives executable examples.
 
 ## Select the right workspace
@@ -27,12 +29,44 @@ For scripts, use `catalog`, `inspect` and `process/visualize --validate-only`. U
 | Beam correction | Uses each image's included acquisition windows, declared maximum supported beam interval and the reference normalization basis |
 | Background | Separate shared BG, or median of the explicitly selected first N acquisition records after their individual corrections |
 | Negative clipping | Off for new signed quantitative BG work; an explicit legacy choice remains reproducible |
-| White spots | Optional local bright-outlier replacement; changed pixels are imputed and recorded, not new independent observations |
+| White spots | Optional local bright-outlier replacement. Changed pixels are recorded as imputed. |
+| Camera hot pixels | Optional exclusion of reviewed regions that recur at fixed coordinates in the reconstructed stack. |
 | Crop | Changes represented image area; does not change the physical electrode-area declaration |
 | Temporal merge | Mean/median retain units; pre-contract sums require a declared count-like quantity and complete per-pixel contributors; new own-dose products require mean/median |
 | Spatial merge | Averages neighboring pixels and records their remaining geometric/valid support |
 | Average | A separate summary of the loaded corrected stack |
 | Partial publication | Off by default; an explicit choice publishes only the exact successful subset with incomplete status and exclusions |
+
+### Review a camera hot-pixel mask
+
+Select one experiment and reconstructed count-image variant in the processing
+notebook. Confirm that the selected frames share the same camera coordinate grid.
+The percentile table shows P90, P95 and P99 for all eligible pixels and for
+positive eligible pixels. It also reports valid support and the zero fraction.
+
+Choose the percentile population, percentile, brightness multiplier and
+recurrence percentage. For example, a coordinate is a candidate if its count
+exceeds five times that frame's positive-pixel P95 in at least 20% of frames
+where the coordinate and threshold are both usable. That would require at least
+two hits in 10 eligible frames or 100 hits in 500. The example values do not
+set a pipeline default.
+
+Review the proposed regions and the effect of the selected mask. The same
+frames are shown before and after on matched color scales, including high
+original mean-count frames and nearby frames. The shared-bin histogram compares
+the original eligible, retained and excluded pixels using their recorded
+counts. Check both the excluded area and the removed share of counts. A
+stationary sample feature can also recur, so choose the regions based on the
+preview and any independent detector evidence available.
+
+Approve the reviewed regions and choose a named processing alternative. The
+approved mask is bound to the source images and selected settings. A changed
+selection needs a new review. The pipeline applies the mask to corrected images
+before local white-spot filtering, cropping or merging, and carries the
+exclusions into publication and subsequent measurements. Means use the
+remaining eligible support. The exclusion covers the selected coordinates.
+Any signal already spread beyond them during reconstruction or reference
+preparation remains in the data.
 
 Reference preparation retains the selectable positive-value floor/block/upsample operator and its invalid mask. With v3 beam correction enabled, sample and reference images are each divided by their own integrated-dose factor `D_i/D0`, where the common `D0` is the selected reference-minute dose. Reference images are normalized individually before their equal-weight mean. Different durations, tiny timing differences and exposures above 60 s are allowed when their count/window and beam evidence is valid. Planned, inferred and included durations remain acquisition provenance. Beam-only output is labeled **counts per reference-minute dose**; [equations and limits](docs/glossary.md#formulas-and-boundaries).
 
@@ -121,7 +155,10 @@ choose a new **Preparation name** to rebuild. An empty failure-message string in
 an otherwise valid partial inventory is accepted; missing or non-text messages
 and inconsistent contributor records remain errors.
 
-With the v3 policy, different finite nonnegative beam values at the same UTC nanosecond are replaced by their arithmetic mean over all original rows, including identical repeats within a mixed group. Folder files contribute their original rows equally. Identical-only duplicates are quiet. One summary warning covers each CLI/API operation, including its nested validation, OB/BG work and all batch experiments. Separate GUI validation, shared-preparation and batch buttons are separate operations and may each show a notice. In a notebook session, corrections followed by background shares one notice; rerunning corrections/project, changing relevant settings or opening a new session starts a new cycle. Saved `beam_provenance` records the policy, original row counts, duplicate groups/multiplicities and source hashes. Unsupported sub-nanosecond beam timestamps fail explicitly.
+With the v3 policy, different finite nonnegative beam values at the same UTC nanosecond are replaced by their arithmetic mean over all original rows, including identical repeats within a mixed group. Folder files contribute their original rows equally. Identical-only duplicates are quiet. One summary warning covers each CLI/API operation, including its nested validation, OB/BG work and all batch experiments. Separate GUI validation, shared-preparation and batch buttons are separate operations and may each show a notice. In a notebook session, corrections followed by background shares one notice; rerunning corrections/project, changing relevant settings or opening a new session starts a new cycle. The beam log records the policy, original row counts, duplicate groups/multiplicities and source hashes. Unsupported sub-nanosecond beam timestamps fail explicitly.
+
+New correction runs write the detailed audit to `obint_beam_log.json.gz`. It stores each distinct shared beam-history record once and links each image to its exposure and correction evidence. Follow the log path recorded in the processing metadata. Older results can still use their original CSV logs. For a spreadsheet of per-image values, see [Inspect a beam-correction log](docs/runbook.md#inspect-a-beam-correction-log).
+
 
 Scripts can group several calls with `from lumacam_pipeline.beam_warnings import beam_warning_operation` and `with beam_warning_operation():`. Separate operations receive separate notices; unrelated warnings retain their existing behavior. The legacy-policy loader keeps its historical duplicate handling; see [compatibility](docs/compatibility.md).
 
@@ -233,3 +270,5 @@ original beam log. Measurement/event CSVs expose interval types, timing confiden
 reasons and the selected display threshold. Missing-image cadence gaps remain
 separate inferred acquisition gaps; point timestamps do not establish exact
 outage boundaries. Review both supported-frame counts and placeholder counts.
+
+For a reference foil that covers part of the sample, use the [Partial OB foil coverage guide](docs/ob-coverage.md). Report the area supported by measured reference pixels and identify any exploratory extension.

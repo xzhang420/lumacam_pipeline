@@ -38,11 +38,14 @@ _SETTINGS = {
     "time_window": {"input", "time_window"},
 }
 _EC_ACTIONS = {"electrochemistry", "synchronization", "event_detection", "combined_plot", "combined_video", "cycle_summary", "nci_event_outputs", "csv_export"}
+_OB_POLICY_ACTIONS = {"image_plot", "individual_image_plots", "image_video", "combined_video",
+                      "nci_event_outputs", "nci_plating_metrics"}
 _MODULES = {
     "image_measurements": ["measurements", "reducers"], "inhomogeneity": ["inhomogeneity", "reducers"],
     "quality": ["quality", "reducers"], "electrochemistry": ["ec_contracts", "sections.electrochemistry"],
     "synchronization": ["sections.electrochemistry", "ec_contracts"], "event_detection": ["sections.events", "ec_contracts"],
     "cycle_summary": ["cycles"], "csv_export": ["csv_export"], "tof_cube": ["sections.tof"],
+    "nci_plating_metrics": ["measurements", "reducers", "legacy_backend.operando_plots"],
 }
 
 
@@ -196,6 +199,10 @@ def capture_export_evidence(session, section, outputs):
             upstream.append(records[source])
             used_sections.add(source)
     if section in {"quality","inhomogeneity"}:used_sections.add("image_measurements")
+    if section in _OB_POLICY_ACTIONS:
+        states = session.artifacts.get("image_pixel_states") or []
+        if any(isinstance(state, dict) and "ob_target" in state for state in states):
+            used_sections.add("image_measurements")
     if section in {"image_plot","individual_image_plots","image_video","combined_plot","combined_video","nci_event_outputs","csv_export"}:
         used_sections.add("time_window")
     if section=="nci_event_outputs":

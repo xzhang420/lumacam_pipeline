@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "rois": [
+    {"name": "Circle interior", "region": "circle", "roi": {"x0": 27.4, "y0": 23.8, "r0": 7}}
+  ],
+  "targets": [
+    {"name": "Finite circle", "type": "circle", "bounds": [2, 1, 52, 47]},
+    {"name": "Slanted edge", "type": "edge", "bounds": [56, 1, 106, 47]}
+  ],
+  "samples": [
+    {
+      "sample": "Calibration pattern",
+      "variant": "variant-a",
+      "cohort_id": "Matched pattern acquisitions",
+      "quantity_kind": "reconstructed_counts",
+      "unit": "counts",
+      "count_statistic": "native",
+      "images": [
+        {"path": "REPLACE_WITH_IMAGE_FOLDER/variant-a/run-01.tiff", "run_id": "run-01", "frame_id": "frame-01", "exposure_s": 60},
+        {"path": "REPLACE_WITH_IMAGE_FOLDER/variant-a/run-02.tiff", "run_id": "run-02", "frame_id": "frame-01", "exposure_s": 60}
+      ]
+    },
+    {
+      "sample": "Calibration pattern",
+      "variant": "variant-b",
+      "cohort_id": "Matched pattern acquisitions",
+      "quantity_kind": "reconstructed_counts",
+      "unit": "counts",
+      "count_statistic": "native",
+      "images": [
+        {"path": "REPLACE_WITH_IMAGE_FOLDER/variant-b/run-01.tiff", "run_id": "run-01", "frame_id": "frame-01", "exposure_s": 60},
+        {"path": "REPLACE_WITH_IMAGE_FOLDER/variant-b/run-02.tiff", "run_id": "run-02", "frame_id": "frame-01", "exposure_s": 60}
+      ]
+    }
+  ]
+}

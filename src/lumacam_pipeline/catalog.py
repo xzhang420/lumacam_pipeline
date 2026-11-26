@@ -26,7 +26,7 @@ _DEFAULTS = {'average': {'collect_in_proposal': False, 'enabled': True, 'filenam
                 'prepared_metadata': {},
                 'source_mode': 'auto',
                 'zero_policy': 'valid'},
- 'batch': {'experiments': [], 'name': '', 'overwrite': False, 'sections': []},
+ 'batch': {'ob_recipe_map': '', 'experiments': [], 'name': '', 'overwrite': False, 'sections': []},
  'combined_plot': {'clean_layout': True,
                    'dpi': 300,
                    'enabled': True,
@@ -67,6 +67,7 @@ _DEFAULTS = {'average': {'collect_in_proposal': False, 'enabled': True, 'filenam
                     'vmax': None,
                     'vmin': None},
  'corrections': {'allow_partial': False,
+                 'ob_footprint_recipe': '',
                  'beam_enabled': None,
                  'beamhistory_path': '',
                  'clip_reference': False,
@@ -90,7 +91,7 @@ _DEFAULTS = {'average': {'collect_in_proposal': False, 'enabled': True, 'filenam
                  'reference_final_subfolder': 'final',
                  'reference_input_mode': None,
                  'reference_preparation_metadata': {},
-                 'reference_thickness_um': 1.0,
+                 'reference_thickness_um': None,
                  'scientific_policy': 'v3',
                  'tpx_time': 2,
                  'unit': '',
@@ -133,6 +134,7 @@ _DEFAULTS = {'average': {'collect_in_proposal': False, 'enabled': True, 'filenam
                      'zero_current_ma': 0.01},
  'gui': {'batch_section_selection': [], 'show_all_sections': False},
  'image_measurements': {'active_threshold': None,
+                        'ob_support_policy': 'measured',
                         'calibrated': False,
                         'electrode_area_mm2': None,
                         'electrode_boundary_confirmed': False,
@@ -207,6 +209,8 @@ _DEFAULTS = {'average': {'collect_in_proposal': False, 'enabled': True, 'filenam
                  'vmax': None,
                  'vmin': None},
  'images': {'allow_partial': False,
+            'camera_hot_pixel_mask_path': '',
+            'camera_hot_pixel_mask_sha256': '',
             'crop_roi': None,
             'enabled': True,
             'frames_per_merge': 1,
@@ -393,6 +397,7 @@ _LIST_KEYS = set('segments bands axis_values rgb_bands figsize surface_zlim imag
 _DICT_KEYS = set('roi crop_roi input_mapping unit_mapping file_boundary_overrides timestamp_folds acquisition_folds beam_folds centre_estimation reference_preparation_metadata prepared_reference_metadata prepared_metadata'.split())
 _MIXED_KEYS = set('plating_current_sign indices methods experiments sections batch_section_selection product_kinds start end mask reference_clip_roi'.split())
 _USER_KEYS = set('fits_hdu acquisition_timezone beam_timezone timestamp_timezone beam_max_interval_seconds count_window_attestation reference_dir prepared_reference_path background_path ob_experiment background_experiment normalization_compatibility capacity_semantics file_boundary_policy file_boundary_overrides reset_policy reset_tolerance_mah segments capacity_anchor adding_current_sign zero_current_ma capacity_to_thickness conversion_basis electrode_area_mm2 active_threshold nominal_exposure_seconds allow_partial pixel_size_um reference_thickness_um'.split())
+_USER_KEYS.update({'ob_footprint_recipe','ob_support_policy','camera_hot_pixel_mask_path','camera_hot_pixel_mask_sha256'})
 _METADATA_KEYS = {'dataset_id','recipe_hash','updated_at','calibrated','reference_tiff_count','background_tiff_count','background_source_tiff_count','metadata_path','reference_source_path'}
 _SUGGEST_KEYS = {'images_pattern','metadata_pattern','run_regex','roi','electrode_diameter_mm'}
 _PREREQUISITES = {
@@ -417,6 +422,7 @@ _ENUMS = {
  ('electrochemistry','capacity_anchor'): ('','zero_at_first','include_initial'),
  ('electrochemistry','adding_current_sign'): ('','negative','positive'),
  ('synchronization','direction'): ('nearest',),
+ ('image_measurements','ob_support_policy'): ('measured','include_exploratory'),
  ('image_measurements','zero_policy'): ('valid','legacy_zero_invalid'),
  ('images','zero_policy'): ('valid','legacy_zero_invalid'),
  ('background','zero_policy'): ('valid','legacy_zero_invalid'),
@@ -638,6 +644,21 @@ def validate_config(values, *, actions=None, role=None):
         if section=='inhomogeneity':
             try:pattern_options(options)
             except ValueError as exc:issues.append(issue(str(exc).split(':',1)[0],str(exc),setting='inhomogeneity'))
+    images = values.get('images', {})
+    mask_path = images.get('camera_hot_pixel_mask_path')
+    mask_digest = images.get('camera_hot_pixel_mask_sha256')
+    if bool(mask_path) != bool(mask_digest):
+        issues.append(issue('CAMERA_MASK_APPROVAL_REQUIRED', 'Camera masking requires both the explicitly approved mask path and its SHA-256.', setting='images.camera_hot_pixel_mask_path'))
+    if mask_digest and (not isinstance(mask_digest, str) or len(mask_digest) != 64 or any(char not in '0123456789abcdef' for char in mask_digest)):
+        issues.append(issue('CAMERA_MASK_APPROVAL_REQUIRED', 'The approved camera mask SHA-256 must contain 64 lowercase hexadecimal characters.', setting='images.camera_hot_pixel_mask_sha256'))
+    if mask_path:
+        workflow = values.get('workflow', {})
+        if ((role is not None and role != 'processing')
+                or ('role' in workflow and workflow['role'] != 'processing')
+                or ('scientific_policy' in workflow and workflow['scientific_policy'] != 'v3')):
+            issues.append(issue('CAMERA_MASK_STAGE_INVALID', 'Camera masking is available only in native-grid v3 processing.'))
+        if 'project' in values and not str(values['project'].get('analysis_name') or '').strip():
+            issues.append(issue('CAMERA_MASK_ALTERNATIVE_REQUIRED', 'An approved camera mask requires a named processing alternative.', setting='project.analysis_name'))
     if actions is not None:
         known = action_catalog()
         for action in actions:
@@ -688,6 +709,7 @@ def v3_defaults(preset='operando_nci', values=None):
     if not getattr(values, 'migration_required', False):
         for section,keys in {
             'background': ('clip_negatives',),
+            'corrections': ('reference_thickness_um',),
             'synchronization': ('tolerance_seconds','allow_extrapolation'),
             'electrochemistry': ('capacity_to_thickness','capacity_semantics','thickness_requested',
                 'file_boundary_policy','file_boundary_overrides','reset_policy','reset_tolerance_mah',

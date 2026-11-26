@@ -17,6 +17,7 @@ from urllib.parse import quote
 
 import numpy as np
 
+from .beam_log_reference import PROVENANCE_KEY, read_beam_log_reference, verify_beam_log_record
 from .config import load_config
 from .handover import MANIFEST, contained_path, file_digest,atomic_json,source_dependency_status
 from .image_io import read_image
@@ -110,6 +111,28 @@ def _measurements(report, path, work, *, plot=True):
     label = str(table.label.iloc[0]) if len(table) else "Image measurement"
     report.facts.append(("Measurement", label))
     report.facts.append(("Measured frames", f"{int(valid.sum())}/{len(table)} finite values"))
+    if "ob_support_policy" in table:
+        footprint = table.loc[table["ob_support_policy"].notna()]
+        if not footprint.empty:
+            row = footprint.iloc[-1]
+            target = int(row["ob_target_pixels"])
+            report.facts.append(("OB footprint on last listed frame", str(row["frame"])))
+            for key, label in (("first_measured", "Initial measured ROI mean"), ("measured_union", "Measured-union ROI mean"),
+                               ("extension_inclusive", "Exploratory extension-inclusive ROI mean")):
+                mean = row[f"ob_{key}_mean"]
+                value = f"{mean:.6g} {row['ob_mean_unit']}" if np.isfinite(mean) else "Unavailable"
+                report.facts.append((label, f"{value} ({int(row[f'ob_{key}_pixels'])}/{target} px)"))
+            if np.isfinite(row["ob_remaining_fraction"]):
+                report.facts.append(("Uncovered target area", f"{row['ob_remaining_fraction']:.1%}"))
+            report.facts.append(("Inferred OB response", f"{int(row['ob_extrapolated_pixels'])} px, "
+                                 f"including {int(row['ob_externally_checked_pixels'])} independently checked px"))
+            common = int(footprint["ob_common_measured_pixels"].max())
+            report.facts.append(("Common measured support", f"{common} px across frames with eligible measured area"))
+            with_no_extension = int((footprint["ob_target_pixels"].gt(0) & footprint["ob_extrapolated_pixels"].eq(0)).sum())
+            if with_no_extension:
+                report.warnings.append(f"{with_no_extension} frames have no eligible inferred OB response within the ROI.")
+            report.warnings.append("A shared reference model contributes correlated error across its frames. "
+                                   "Differences between means on different areas can reflect sample inhomogeneity.")
     if "quality_flags" in table:
         flags = table.quality_flags.fillna("").astype(str)
         flagged = int(flags.ne("").sum())
@@ -184,11 +207,64 @@ def _quantitative_support_text(report):
     return '; '.join(f'{key}: {value}' for key,value in report.facts if key in names)
 
 
+def _camera_mask_facts(report, root, payload):
+    evidence=payload.get('camera_hot_pixel_mask') or {}
+    if not evidence:return
+    report.facts.append(('Approved camera exclusion',evidence.get('approval_sha256','unrecorded')))
+    report.facts.append(('Camera exclusion reason','CAMERA_HOT_PIXEL; excluded area is missing, with no extrapolation'))
+    frames=evidence.get('application',{}).get('frames',[])
+    if frames:
+        report.facts.append(('Camera-mask application frames',str(len(frames))))
+        report.facts.append(('Newly excluded measured pixel occurrences',
+            str(sum(row.get('newly_excluded_measured_pixels',0) for row in frames))))
+        fractions=[row['removed_signal_fraction'] for row in frames if row.get('removed_signal_fraction') is not None]
+        if fractions:report.facts.append(('Removed eligible signal fraction (frame range)',
+            f'{min(fractions):.6g} to {max(fractions):.6g}'))
+        geometry=frames[0]
+        report.facts.append(('Fixed excluded camera area',
+            f"{geometry.get('geometric_excluded_pixels',0)} / {geometry.get('nominal_pixels',0)} native pixels"))
+        report.links.append(('Complete camera-mask application audit',root/MANIFEST))
+    approval=evidence.get('published_approval',{})
+    if approval.get('path'):report.links.append(('Reviewed camera-mask evidence',contained_path(root,approval['path'])))
+
+
+def _beam_log_link(report, metadata, *, published=None):
+    """Link the exact recorded artifact without loading historical CSV rows."""
+    try:
+        if published is not None:
+            root, record = published
+            path = verify_beam_log_record(root, record)
+        elif metadata.is_file():
+            reference = read_beam_log_reference(metadata)
+            if reference is None:
+                return
+            path = reference["path"]
+            if reference["sha256"] is not None:
+                verify_beam_log_record(metadata.parent, {**reference,
+                    "path": path.relative_to(metadata.parent.resolve()).as_posix()})
+            elif not path.is_file():
+                raise ValueError(f"Recorded beam correction log is unavailable: {path}")
+        else:
+            return
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        report.warnings.append(f"BEAM_LOG_UNAVAILABLE: {exc}")
+        return
+    report.links.append(("Detailed beam correction log", path))
+
+
+def _processing_beam_log_link(report, root, payload):
+    bound = payload.get("required_provenance", {}).get(PROVENANCE_KEY)
+    _beam_log_link(report, root / "processing/processing_metadata.json",
+                  published=None if bound is None else (root, bound))
+
+
 def _processing_history(report, source, payload):
     if payload:
+        _camera_mask_facts(report, source, payload)
         report.facts.extend(_quantitative_support_facts(payload))
         report.links.append(("Source processing manifest", source / MANIFEST))
         report.links.append(("Source processing settings", source / "processing/config_used.ini"))
+        _processing_beam_log_link(report, source, payload)
         dependency_rows=source_dependency_status(source,payload.get('source_dependencies',[]))
         unavailable=[row for row in dependency_rows if row['status']=='unavailable' and not row.get('required')]
         changed=[row for row in dependency_rows if row['status']=='changed']
@@ -219,6 +295,7 @@ def _processing_history(report, source, payload):
             if bg.get("background_subtraction"):
                 report.facts.append(("Historical background subtraction", "Recorded; existing final values retained"))
             report.links.append(("Original processing metadata (historical paths)", metadata))
+            _beam_log_link(report, metadata)
             if (records / "operando_config.ini").is_file():
                 report.links.append(("Original operando configuration (historical record)", records / "operando_config.ini"))
 
@@ -423,7 +500,15 @@ def _profile(root, work):
             report.warnings.append(notes[key])
     report.warnings.extend(notes.get("quality_notes", []))
     if payload.get("status")=="incomplete":
-        report.warnings.append("INCOMPLETE_DATASET: upstream processing published only an explicitly selected successful subset.")
+        report.warnings.append("INCOMPLETE_DATASET: upstream processing published only the successful subset.")
+        inventory = payload.get("source_inventory", {})
+        for label, evidence in (("Sample", inventory), ("Reference", inventory.get("upstream_reference_inventory")),
+                                ("Background", inventory.get("upstream_background_inventory"))):
+            failures = (evidence or {}).get("failed_sources", [])
+            if failures:
+                examples = [f"{row.get('source', 'unknown')}: {row.get('reason') or row.get('code', 'unrecorded')}"
+                            for row in failures[:5] if isinstance(row, dict)]
+                report.warnings.append(f"{label} exclusions ({len(failures)}): " + "; ".join(examples))
     movie_rows={}
     for status_path in sorted((root/"records").glob("*/movie_status.json")):
         row=_json(status_path)
@@ -492,6 +577,8 @@ def _processed(root, work):
         ("Pixel size (µm)", str(payload.get("pixel_size_um") or "unknown")),
         ("Dataset ID", payload.get("dataset_id", "unknown"))]
     report.links = [("Processed dataset", root / MANIFEST), ("Processing settings used", root / "processing/config_used.ini")]
+    _processing_beam_log_link(report, root, payload)
+    _camera_mask_facts(report, root, payload)
     report.facts.extend(_quantitative_support_facts(payload))
     inventory=payload.get("source_inventory",{})
     report.facts.append(("Selected / successful / failed sources",
@@ -509,6 +596,15 @@ def _processed(root, work):
     imputed=sum(frame.get("support",{}).get("imputed_pixels",0) for frame in payload.get("frames",[]))
     if invalid:report.warnings.append(f"INVALID_PIXEL_SUPPORT: {invalid} invalid pixel occurrences remain missing across stored frames.")
     if imputed:report.warnings.append(f"IMPUTED_PIXEL_SUPPORT: {imputed} pixel occurrences depend on recorded reference floors, preparation or filter imputation; this does not necessarily mean the sample pixels were replaced. Inspect support reason masks.")
+    footprint_frames = [frame['support'] for frame in payload.get("frames", []) if frame.get("ob_footprint")]
+    if footprint_frames:
+        target_pixels = sum(row["ob_target_pixels"] for row in footprint_frames)
+        for column, label in (("ob_first_measured_pixels", "Initial measured support"), ("ob_measured_pixels", "Measured-union support"),
+                              ("ob_extrapolated_pixels", "Exploratory support"), ("ob_externally_checked_pixels", "Independently checked support"),
+                              ("ob_unsupported_pixels", "Uncovered support")):
+            pixels = sum(row[column] for row in footprint_frames)
+            report.facts.append((label, f"{pixels:,}/{target_pixels:,} target pixel occurrences"))
+        report.warnings.append("Stored previews and averages can show the accepted inferred region. Default ROI summaries use measured OB support.")
     stale=[item for item in report.evidence["artifacts"].values() if item["status"]=="stale"]
     if stale:report.warnings.append("STALE_EVIDENCE: processing products changed; previews and quantitative summaries are withheld. "+" ".join(stale[0]["reasons"]))
     recipes = _json(root / "processing/recipes.json") if (root / "processing/recipes.json").is_file() else {}
@@ -531,18 +627,36 @@ def _processed(root, work):
     if average and not stale:
         path = contained_path(root, average)
         image, _ = read_image(path)
+        if footprint_frames:
+            from .pixel_states import image_beam_evidence, read_pixel_states
+            from .reducers import pixel_support
+            try:
+                if not image_beam_evidence(path).get("ob_footprint"):
+                    raise ValueError("The average lacks footprint evidence.")
+                states = read_pixel_states(path, image)
+                measured = pixel_support(image, states, include_ob_extrapolated=False)[0]
+                image = np.where(measured, image, np.nan)
+            except (ValueError, OSError) as exc:
+                report.warnings.append(f"Saved average withheld because its OB footprint support could not be verified. {exc}")
+                image = None
+    else:
+        image = None
+    if image is not None:
         fig = _new_figure((6, 5)); axis = fig.subplots()
         artist = axis.imshow(image, origin="upper", cmap="inferno")
         fig.colorbar(artist, ax=axis, label=payload.get("unit") or "Image intensity (a.u.)")
         axis.set(xlabel="x (pixel)", ylabel="y (pixel)")
         target = work / "average.png"; fig.savefig(target, dpi=130)
-        report.figures.append(_figure(target, "Saved experiment-average image", "Display of the existing average TIFF; no new average was calculated."))
+        caption = ("Measured OB pixels of the existing average TIFF." if footprint_frames else
+                   "Display of the existing average TIFF; no new average was calculated.")
+        report.figures.append(_figure(target, "Saved experiment-average image", caption))
         report.links.append(("Average TIFF", path))
         report.facts.append(("Frames contributing to saved average", str(report.count)))
         finite = image[np.isfinite(image)]
         if finite.size:
-            report.facts.append(("Average-image pixel min / mean / max", f"{finite.min():.6g} / {finite.mean():.6g} / {finite.max():.6g} (stored image units; whole-image QC)"))
-    else:
+            basis = f"{finite.size:,} measured OB pixels" if footprint_frames else "whole-image QC"
+            report.facts.append(("Average-image pixel min / mean / max", f"{finite.min():.6g} / {finite.mean():.6g} / {finite.max():.6g} (stored image units; {basis})"))
+    elif not average or stale:
         report.warnings.append("No saved average is recorded; representative frames are shown instead.")
     report.warnings.append("Processing QC previews are not scientific ROI measurements. Open the visualization notebook for "
         +("thickness/ROI measurements" if payload.get('quantity',{}).get('kind')=='calibrated_thickness' else "ROI measurements")

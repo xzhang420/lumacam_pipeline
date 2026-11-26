@@ -111,12 +111,18 @@ def _source_dependencies(session,root):
     proposal=Path(proposal).expanduser().resolve()
     if proposal.is_file():proposal=proposal.parent
     found=[]
+    visited=set()
     def visit(value):
+        if not isinstance(value,(dict,list,tuple)) or id(value) in visited:
+            return
+        # Frames can share large parsing records. Visit each container once
+        # without losing source records inside any part of the correction audit.
+        visited.add(id(value))
         if isinstance(value,dict):
             for key,item in value.items():
                 if key=='source_content_records' and isinstance(item,(list,tuple)):found.extend(item)
                 elif isinstance(item,(dict,list,tuple)):visit(item)
-        elif isinstance(value,(list,tuple)):
+        else:
             for item in value:visit(item)
     explicit=session.artifacts.get('source_content_records') or []
     found.extend(explicit)
@@ -163,7 +169,7 @@ def _source_dependencies(session,root):
         portable=Path(os.path.relpath(path,root)).as_posix() if local or within_proposal else str(path)
         records.append({**{key:value for key,value in record.items() if key not in {'path','sha256','external','required'}},
             'role':role,'path':portable,'sha256':digest,'external':not(local or within_proposal),
-            'required':bool(local and background and (path==Path(background).resolve() or str(path).startswith(str(Path(background).resolve())+'.')))})
+            'required':bool(local and (record.get('required') or background and (path==Path(background).resolve() or str(path).startswith(str(Path(background).resolve())+'.'))))})
     return records,proposal
 
 
@@ -172,6 +178,7 @@ def publish_processed_dataset(session):
     from . import __version__
     from .reducers import pixel_support, area_support
     from .beam_contract import canonical_windows
+    from .beam_log_reference import PROVENANCE_KEY, session_beam_log_record, verify_beam_log_record
     from .time_contract import normalize_timestamp
     root=Path(session.artifacts.require('results_dir'))
     from . import dose_normalization as dose_contract
@@ -190,6 +197,53 @@ def publish_processed_dataset(session):
     if revised and not dependencies:
         raise ValueError('SOURCE_CONTENT_REQUIRED: publication requires content identities for the used reconstructed inputs.')
     provenance={}
+    previous = root / MANIFEST
+    previous_payload = json.loads(previous.read_text(encoding='utf-8')) if previous.is_file() else None
+    previous_log = (previous_payload or {}).get('required_provenance', {}).get(PROVENANCE_KEY)
+    current_log = session_beam_log_record(root, session.artifacts.get('correction_result'))
+    if previous_log is not None:
+        if current_log is not None and current_log != previous_log:
+            raise ValueError('Published beam correction log differs. Choose a new Analysis name.')
+        if current_log is None:
+            verify_beam_log_record(root, previous_log)
+    if current_log is not None or previous_log is not None:
+        provenance[PROVENANCE_KEY] = current_log or previous_log
+    camera_evidence=(session.artifacts.get('camera_hot_pixel_mask')
+        if session.config.get('images',{}).get('camera_hot_pixel_mask_path') else None)
+    if session.config.get('images',{}).get('camera_hot_pixel_mask_path'):
+        from .preflight import validate_camera_hot_pixel_scope
+        from .time_contract import ContractError
+        validate_camera_hot_pixel_scope(session.config, dataset=session.artifacts.get('dataset'),
+            products=session.artifacts.get('source_products'), experiment=session.artifacts.get('experiment'))
+        if not camera_evidence:
+            raise ContractError('CAMERA_MASK_EVIDENCE_REQUIRED', 'Apply the approved camera mask in the image stage before publication.')
+        options=session.config['images']
+        approval_bytes=Path(options['camera_hot_pixel_mask_path']).read_bytes()
+        expected=options['camera_hot_pixel_mask_sha256']
+        if camera_evidence.get('approval_sha256')!=expected:
+            raise ContractError('CAMERA_MASK_EVIDENCE_REQUIRED', 'Loaded image artifacts use a different camera-mask approval; rerun the image stage.')
+        if hashlib.sha256(approval_bytes).hexdigest()!=expected:
+            raise ContractError('CAMERA_MASK_APPROVAL_CHANGED', 'The camera mask approval changed before publication.')
+        relative='processing/camera_hot_pixel_mask.json'
+        approval=contained_path(root,relative)
+        if approval.is_file() and approval.read_bytes()!=approval_bytes:
+            raise ContractError('CAMERA_MASK_OUTPUT_CONFLICT', 'An existing published camera approval differs; choose a new processing alternative.')
+        if not approval.is_file():
+            approval.parent.mkdir(parents=True,exist_ok=True)
+            fd,name=tempfile.mkstemp(dir=approval.parent,prefix='.camera-mask-')
+            try:
+                with os.fdopen(fd,'wb') as handle:handle.write(approval_bytes)
+                try:
+                    os.link(name,approval)
+                except FileExistsError:
+                    if approval.read_bytes()!=approval_bytes:
+                        raise ContractError('CAMERA_MASK_OUTPUT_CONFLICT', 'Another camera-mask approval already occupies the result path.')
+            finally:
+                if os.path.exists(name):os.unlink(name)
+        provenance['camera_hot_pixel_mask']={'path':relative,'sha256':expected}
+        local_record={'role':'published_camera_hot_pixel_mask','path':relative,'sha256':expected,
+            'external':False,'required':True}
+        if local_record not in dependencies:dependencies.append(local_record)
     if revised:
         required={'config_snapshot':'processing/config_used.ini','recipes':'processing/recipes.json',
             **(session.artifacts.get('processing_required_provenance') or {})}
@@ -220,7 +274,8 @@ def publish_processed_dataset(session):
     bounds=session.artifacts.get('image_exposure_bounds')
     semantics=session.artifacts.get('image_timestamp_semantics')
     source_groups=session.artifacts.get('image_source_groups')
-    from .pixel_states import is_beam_disruption, beam_events_from_audits
+    from .pixel_states import is_beam_disruption, beam_events_from_audits, frame_footprint_evidence, validate_saved_footprint
+    from .ob_support import OB_DETAILS
     frame_audits=[]
     for label,value in (('states',states),('counts',counts),('windows',windows),('timestamp semantics',semantics),('source groups',source_groups)):
         if value is not None and len(value)!=len(images):
@@ -234,7 +289,10 @@ def publish_processed_dataset(session):
             state=None if states is None else states[index]
             eligible,imputed,masked,invalid=pixel_support(array,state)
             fraction,incomplete=area_support(array,state)
-            audits=[audit for member in (source_groups[index] if source_groups is not None else []) for audit in member.get('beam_gap_audits',[])]
+            members = source_groups[index] if source_groups is not None else []
+            footprint = frame_footprint_evidence(members, fallback=published_basis.get('ob_footprint')) if isinstance(state, dict) and 'ob_target' in state else None
+            validate_saved_footprint(state, array.shape, footprint)
+            audits=[audit for member in members for audit in member.get('beam_gap_audits',[])]
             if not audits:
                 raw_audits=session.artifacts.get('beam_gap_audits') or []
                 if len(raw_audits)==len(images) and raw_audits[index]:
@@ -260,9 +318,13 @@ def publish_processed_dataset(session):
             filename=f'frame_{index:05d}.tiff';target=stage/filename
             description = (json.dumps({'AcquisitionTime':timestamp,'normalization_basis':_json_value(dose_contract.image_metadata(published_basis))})
                 if dose_contract.FIELD in published_basis else (f'AcquisitionTime:{timestamp}' if timestamp else 'Time unavailable'))
-            if audits:
+            if audits or footprint:
                 inline=json.loads(description) if description.startswith('{') else {'AcquisitionTime':timestamp}
-                inline.update(beam_gap_audits=_json_value(audits),validity_required=True,beam_disruption=disruption)
+                inline['validity_required']=True
+                if audits:
+                    inline.update(beam_gap_audits=_json_value(audits),beam_disruption=disruption)
+                if footprint:
+                    inline['ob_footprint']=_json_value(footprint)
                 description=json.dumps(inline)
             tifffile.imwrite(target,array,metadata=None,description=description)
             frame={'path':f'images/processed_frames/{filename}','timestamp':timestamp,'shape':list(array.shape),
@@ -271,6 +333,8 @@ def publish_processed_dataset(session):
             if audits:
                 frame['beam_gap_audits']=_json_value(audits)
                 frame['beam_disruption']=disruption
+            if footprint:
+                frame['ob_footprint']=_json_value(footprint)
             if source_groups is not None:
                 frame['contributors']=_json_value(source_groups[index])
             elif index<len(paths) and Path(paths[index]).is_file():
@@ -281,10 +345,11 @@ def publish_processed_dataset(session):
                 raise ValueError('Contributor count shape does not match the published frame.')
             support=stage/(filename+'.validity.npz')
             detail_masks={key:np.asarray(value,dtype=bool) for key,value in (state or {}).items() if key!='imputed_count' and key.startswith(('reason_','imputed_'))} if isinstance(state,dict) else {}
-            np.savez_compressed(support,**detail_masks,invalid=invalid,imputed=imputed,masked_out=masked,
+            footprint_arrays={key:state[key] for key in OB_DETAILS if key in state} if footprint else {}
+            np.savez_compressed(support,**detail_masks,**footprint_arrays,invalid=invalid,imputed=imputed,masked_out=masked,
                 valid=eligible,spatial_area_fraction=fraction,incomplete_area_support=incomplete,
                 nominal_count=np.asarray(int(selected_counts['nominal_count'])),valid_count=valid_count,imputed_count=imputed_count)
-            if audits:
+            if audits or footprint:
                 inline['validity_sha256']=file_digest(support)
                 tifffile.imwrite(target,array,metadata=None,description=json.dumps(inline))
                 frame['sha256']=file_digest(target)
@@ -292,6 +357,12 @@ def publish_processed_dataset(session):
                 'nominal_count':int(selected_counts['nominal_count']),'count_axes':selected_counts.get('axes','selected temporal sources'),
                 'valid_pixels':int(eligible.sum()),'imputed_pixels':int((eligible&imputed).sum()),'masked_pixels':int(masked.sum()),
                 'invalid_pixels':int((invalid&~masked).sum()),'state_detail_counts':{key:int(value.sum()) for key,value in detail_masks.items()}}
+            if footprint:
+                frame['support'].update({key+'_pixels':int((state[key] & eligible).sum())
+                                         for key in ('ob_measured','ob_extrapolated','ob_externally_checked')})
+                frame['support'].update(ob_target_pixels=int(state['ob_target'].sum()),
+                    ob_first_measured_pixels=int((state['ob_first_measured'] & ~masked).sum()),
+                    ob_unsupported_pixels=int((state['ob_target'] & ~eligible).sum()))
             actual_windows=canonical_windows(windows[index]) if windows and windows[index] else []
             if actual_windows:
                 frame['exposure_windows']=_json_value(actual_windows)
@@ -327,6 +398,12 @@ def publish_processed_dataset(session):
         'proposal_root_relative':Path(os.path.relpath(proposal,root)).as_posix(),
         'processing_settings':{key:session.config.get(key,{}) for key in ('layout','corrections','background','images')},
         'config_snapshot':'processing/config_used.ini','required_provenance':provenance}
+    if camera_evidence:
+        payload['camera_hot_pixel_mask']={**_json_value(camera_evidence),
+            'published_approval':provenance['camera_hot_pixel_mask'], 'reason':'CAMERA_HOT_PIXEL'}
+    else:
+        payload['processing_settings']['images']={key:value for key,value in payload['processing_settings']['images'].items()
+            if key not in {'camera_hot_pixel_mask_path','camera_hot_pixel_mask_sha256'}}
     if any(frame_audits):
         payload['beam_events']=beam_events_from_audits(frame_audits)
         payload['beam_placeholder_count']=sum(bool(frame.get('beam_disruption')) for frame in frames)
@@ -343,14 +420,19 @@ def publish_processed_dataset(session):
     code_root=Path(__file__).parent
     code_paths=('handover.py','provenance.py','image_io.py','reducers.py','measurements.py','sections/images.py',
         'beam_contract.py','time_contract.py','pixel_states.py','legacy_backend/operando_data.py')
+    if PROVENANCE_KEY in provenance:
+        code_paths+=('beam_log.py','beam_log_reference.py')
     if 'derivation' in (session.artifacts.get('processing_required_provenance') or {}):
         code_paths+=('processed_variant.py',)
+    if camera_evidence:code_paths+=('camera_hot_pixels.py',)
+    if any(frame.get('ob_footprint') for frame in frames):
+        code_paths+=('ob_footprint.py','ob_footprint_io.py','ob_footprint_recipe.py','ob_footprint_stats.py','ob_support.py')
     payload['producing_code']={'version':__version__,'sha256':{name:file_digest(code_root/name) for name in code_paths if (code_root/name).is_file()}}
     identity={key:payload[key] for key in ('frames','pixel_size_um','unit','quantity','nci_calibrated','status','source_inventory','source_dependencies','normalization_basis')}
     if 'beam_events' in payload:identity['beam_events']=payload['beam_events']
+    if 'camera_hot_pixel_mask' in payload:identity['camera_hot_pixel_mask']=payload['camera_hot_pixel_mask']
     payload['dataset_id']=hashlib.sha256(json.dumps(identity,sort_keys=True,default=str).encode()).hexdigest()
-    previous=root/MANIFEST
-    if previous.is_file() and json.loads(previous.read_text()).get('dataset_id')!=payload['dataset_id']:
+    if previous_payload is not None and previous_payload.get('dataset_id')!=payload['dataset_id']:
         raise ValueError('Published dataset metadata differs. Use a new Analysis name; previous manifest was preserved.')
     average=session.artifacts.get('average_image_path')
     if average and Path(average).is_file() and Path(average).is_relative_to(root):
@@ -358,6 +440,17 @@ def publish_processed_dataset(session):
     atomic_json(root/MANIFEST,_json_value(payload))
     session.artifacts.put('processed_dataset_path',root/MANIFEST,'images')
     return root/MANIFEST
+
+
+def require_complete_manifest(dataset, expected_sha256):
+    if dataset.get("manifest_sha256") != expected_sha256 or not dataset.get("manifest"):
+        raise ValueError("PROCESSING_HANDOFF_MISMATCH: expected the exact verified processing manifest.")
+    inventory = dataset.get("source_inventory") or {}
+    dependencies = [inventory.get(key) or {} for key in ("upstream_reference_inventory", "upstream_background_inventory")]
+    if (dataset.get("status") != "complete" or inventory.get("status") != "complete"
+            or inventory.get("failed_sources")
+            or any(row.get("status") == "incomplete" or row.get("failed_sources") for row in dependencies)):
+        raise ValueError("PROCESSING_HANDOFF_INCOMPLETE: inspect source exclusions before analyzing this subset.")
 
 
 def load_processed_images(source, *, pattern="", fits_hdu=None, timestamp_timezone="",
@@ -375,15 +468,22 @@ def load_processed_images(source, *, pattern="", fits_hdu=None, timestamp_timezo
     if source.is_dir() and (source / MANIFEST).is_file():
         manifest = source / MANIFEST
     payload = {}
+    manifest_sha256 = None
     if manifest:
         root = manifest.parent.parent
-        payload = json.loads(manifest.read_text(encoding="utf-8"))
+        raw_manifest = manifest.read_bytes()
+        manifest_sha256 = hashlib.sha256(raw_manifest).hexdigest()
+        payload = json.loads(raw_manifest.decode("utf-8"))
         if payload.get("schema_version") not in {1, SCHEMA_VERSION}:
             raise ValueError("Unsupported processed dataset schema; use a compatible pipeline version.")
-        for record in payload.get('required_provenance',{}).values():
-            required=contained_path(root,record['path'])
-            if not required.is_file() or file_digest(required)!=record.get('sha256'):
-                raise ValueError(f'Required processing provenance changed or missing: {required}')
+        from .beam_log_reference import PROVENANCE_KEY, verify_beam_log_record
+        for label,record in payload.get('required_provenance',{}).items():
+            if label == PROVENANCE_KEY:
+                verify_beam_log_record(root, record, verify_frames=True)
+            else:
+                required=contained_path(root,record['path'])
+                if not required.is_file() or file_digest(required)!=record.get('sha256'):
+                    raise ValueError(f'Required processing provenance changed or missing: {required}')
         frames = payload.get("frames", [])
         paths = [contained_path(root, frame["path"]) for frame in frames]
         if len(set(paths)) != len(paths) or len(paths) != payload.get("frame_count"):
@@ -430,8 +530,12 @@ def load_processed_images(source, *, pattern="", fits_hdu=None, timestamp_timezo
         if file_digest(path)!=digest:raise ValueError('SOURCE_CONTENT_CHANGED: image changed during reading: '+str(path))
         if frame.get("shape") and list(array.shape) != frame["shape"]:
             raise ValueError(f"Image shape disagrees with manifest: {path}")
-        from .pixel_states import image_beam_evidence
+        from .pixel_states import image_beam_evidence, validate_saved_footprint
+        from .ob_support import OB_DETAILS
         inline_evidence=image_beam_evidence(path)
+        footprint=inline_evidence.get('ob_footprint')
+        if manifest and footprint!=frame.get('ob_footprint'):
+            raise ValueError('Portable footprint metadata disagrees with image-bound evidence.')
         inline_audits=inline_evidence.get('beam_gap_audits') or ([inline_evidence['beam_gap_audit']] if inline_evidence.get('beam_gap_audit') else [])
         if manifest and inline_audits!=frame.get('beam_gap_audits',[]):
             raise ValueError('Portable beam audits disagree with image-bound evidence.')
@@ -445,12 +549,15 @@ def load_processed_images(source, *, pattern="", fits_hdu=None, timestamp_timezo
             support=frame['support'];sidecar=contained_path(root,support['path'])
             if not sidecar.is_file() or file_digest(sidecar)!=support.get('sha256'):
                 raise ValueError(f'Processed support changed or missing: {sidecar}')
+            if footprint and inline_evidence.get('validity_sha256')!=support.get('sha256'):
+                raise ValueError('Footprint support digest disagrees with image-bound evidence.')
             with np.load(sidecar,allow_pickle=False) as saved:
-                state={key:np.array(saved[key],copy=True) for key in saved.files if key!='imputed_count' and (key in {'invalid','imputed','masked_out','spatial_area_fraction','incomplete_area_support'} or key.startswith(('reason_','imputed_')))}
+                state={key:np.array(saved[key],copy=True) for key in saved.files if key!='imputed_count' and (key in OB_DETAILS or key in {'invalid','imputed','masked_out','spatial_area_fraction','incomplete_area_support'} or key.startswith(('reason_','imputed_')))}
                 count={'nominal_count':int(saved['nominal_count']),'valid_count':np.array(saved['valid_count'],copy=True),'imputed_count':np.array(saved['imputed_count'],copy=True),'axes':support.get('count_axes','selected temporal sources')}
             if file_digest(sidecar)!=support.get('sha256'):raise ValueError('SOURCE_CONTENT_CHANGED: support changed during reading: '+str(sidecar))
             from .reducers import pixel_support
             pixel_support(array,state)
+            validate_saved_footprint(state,array.shape,footprint)
             if count['valid_count'].shape!=array.shape or count['imputed_count'].shape!=array.shape:
                 raise ValueError('Portable contributor-count shape differs from frame shape.')
             if count['nominal_count']<1 or np.any(count['valid_count']<0) or np.any(count['valid_count']>count['nominal_count']) or np.any(count['imputed_count']<0) or np.any(count['imputed_count']>count['valid_count']):
@@ -526,7 +633,7 @@ def load_processed_images(source, *, pattern="", fits_hdu=None, timestamp_timezo
             "unit": str(unit or payload.get("unit") or next(iter(units), "")),
             "nci_calibrated": calibrated_flag,
             "experiment": payload.get("experiment") or root.name,
-            "dataset_id": identity, "manifest": manifest,
+            "dataset_id": identity, "manifest": manifest, "manifest_sha256": manifest_sha256,
             "timing_available": known_times, "records": records,
             "timestamp_provenance":time_provenance,"exposure_timestamp_provenance":exposure_provenance,
             "pixel_states":pixel_states,"contributor_counts":contributor_counts,
@@ -535,6 +642,7 @@ def load_processed_images(source, *, pattern="", fits_hdu=None, timestamp_timezo
             "quantity":declared_quantity,
             "source_image_count":payload.get('source_image_count',len(paths)),
             "source_dependencies":payload.get('source_dependencies',[]),"normalization_basis":payload.get('normalization_basis',{}),
+            **({'camera_hot_pixel_mask':payload['camera_hot_pixel_mask']} if payload.get('camera_hot_pixel_mask') else {}),
             "source_dependency_status":source_dependency_status(root,payload.get('source_dependencies',[])),
             "proposal_root":(root/payload['proposal_root_relative']).resolve() if payload.get('proposal_root_relative') is not None else None,
             "source_inventory":payload.get('source_inventory',{}),"status":payload.get('status','legacy_or_imported'),

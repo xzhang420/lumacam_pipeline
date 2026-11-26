@@ -16,8 +16,9 @@ from ..average_collection import copy_average
 from ..result_layout import average_filename
 from ..products import is_all_runs_sum
 from ..section import PipelineSection, SectionOutcome, SectionState
-from ..white_spots import filter_settings, remove_white_spots
+from ..white_spots import filter_settings, remove_white_spots, filter_footprint_frame
 from ..reducers import pixel_support, aggregate_frames, spatial_average, validate_reducer
+from ..ob_support import ob_masks, footprint_state, first_control, target_area
 
 
 def preview_white_spots(session, index=0):
@@ -38,13 +39,14 @@ def preview_white_spots(session, index=0):
         raise ValueError(f"Preview frame must be between 0 and {len(paths) - 1}; discover data first.")
     path = Path(paths[index])
     original = np.asarray(tifffile.imread(path), dtype=np.float32)
+    state = None
     if session.config.get('workflow',{}).get('scientific_policy')=='v3':
         from ..handover import read_pixel_states
         state=read_pixel_states(path,original)
         _,_,masked,invalid=pixel_support(original,state)
         original[invalid | masked]=np.nan
     settings = filter_settings(session.section_config("images"))
-    filtered, mask, stats = remove_white_spots(original, **{k: v for k, v in settings.items() if k != "enabled"})
+    filtered, mask, stats, _ = filter_footprint_frame(original, state, **{k: v for k, v in settings.items() if k != "enabled"})
     return path, original, filtered, mask, stats
 
 
@@ -126,6 +128,82 @@ def _source_product_time(dataset, product, tpx_time=2.0, metadata_only=False):
         from ..image_io import read_image
         return read_image(product.path)[1]["timestamp"]
     return module._source_image_datetime(str(product.path))
+
+
+def _validate_camera_application_lineage(session, evidence, original_selected, selected,
+                                         selected_indices, records, failed, allow_partial):
+    """Bind actual corrected/BG contributors to approved original acquisition slots.
+
+    Partial processing is admitted only when each missing stage input has an
+    explicit failure record. A successful output silently omitted from the
+    selected list, duplicate slots, and basename-only aliases are ambiguous.
+    """
+    from ..time_contract import ContractError
+    def identity(path):return str(Path(path).expanduser().resolve())
+    def reject(message):raise ContractError('CAMERA_MASK_LINEAGE_INVALID', message)
+    approved=evidence['sources']
+    originals=[identity(row['path']) for row in approved]
+    if [identity(path) for path in original_selected]!=originals or len(set(originals))!=len(originals):
+        reject('The processing inventory must retain the exact approved ordered original reconstructed sources.')
+    if (any(not isinstance(index,int) or isinstance(index,bool) or not 0<=index<len(originals) for index in selected_indices)
+            or len(set(selected_indices))!=len(selected_indices)):
+        reject('Every selected corrected frame must have one unique in-range original acquisition slot.')
+    artifacts=session.artifacts
+    lineage=dict(zip(originals,range(len(originals))))
+    correction=(artifacts.get('correction_result') or {}).get('source_inventory') or {}
+    background=artifacts.get('background_result') or {}
+    def stage(inventory, previous, label):
+        inputs=[identity(path) for path in inventory.get('selected_sources',[])]
+        if inputs!=list(previous):reject(label+' input selection differs from the declared upstream output lineage.')
+        successes=[identity(path) for path in inventory.get('successful_sources',[])]
+        outputs=[identity(path) for path in inventory.get('successful_outputs',[])]
+        failures=inventory.get('failed_sources') or []
+        if len(successes)!=len(outputs) or len(set(successes))!=len(successes) or len(set(outputs))!=len(outputs):
+            reject(label+' successful source/output mapping is incomplete or duplicated.')
+        failed_inputs=[]
+        for failure in failures:
+            if not isinstance(failure,dict) or not failure.get('source') or not failure.get('reason') or not failure.get('code'):
+                reject(label+' omissions need explicit source, reason and code audit records.')
+            failed_inputs.append(identity(failure['source']))
+        if (len(set(failed_inputs))!=len(failed_inputs) or set(successes)&set(failed_inputs)
+                or set(successes)|set(failed_inputs)!=set(inputs)):
+            reject(label+' successful and audited failed inputs must partition the original selected inputs.')
+        if failed_inputs and not allow_partial:reject(label+' omissions require explicit partial-processing authorization.')
+        return {output:previous[source] for source,output in zip(successes,outputs)}
+    if correction:
+        lineage=stage(correction,lineage,'Correction')
+    if background:
+        # The BG implementation moves pre-BG frames into this fixed result-local
+        # directory when it reuses the correction output directory. No arbitrary
+        # same-basename pathname is a valid relocation.
+        relocated={}
+        background_inputs=[identity(path) for path in background.get('selected_sources',[])]
+        root=Path(artifacts.require('results_dir')).resolve()
+        for output,index in lineage.items():
+            alternate=identity(root/'processing/intermediate/beam_ob_corrected'/Path(output).name)
+            chosen=output if output in background_inputs else alternate
+            if chosen!=output and (chosen not in background_inputs
+                    or Path(output).parent!=Path(artifacts.require('analysis_image_dir')).resolve()):
+                reject('Background input relocation does not match the audited native-frame route.')
+            relocated[chosen]=index
+        lineage=stage(background,relocated,'Background')
+    chosen=[identity(path) for path in selected]
+    if len(set(chosen))!=len(chosen) or set(chosen)!=set(lineage):
+        reject('Actual image inputs must equal the exact successful processing output inventory.')
+    for path,index in zip(chosen,selected_indices):
+        if lineage[path]!=index:reject('A selected image is associated with a different approved original acquisition slot.')
+    record_paths=[identity(record['path']) for record in records]
+    if len(set(record_paths))!=len(record_paths):reject('Loaded image records duplicate a processing output.')
+    omitted=set(chosen)-set(record_paths)
+    audited={identity(row['source']) for row in failed if isinstance(row,dict) and row.get('source') and row.get('reason') and row.get('code')}
+    if omitted and (not allow_partial or not omitted<=audited):
+        reject('Unreadable processing outputs need explicit partial authorization and an omission audit.')
+    for record in records:
+        path=identity(record['path']);index=record['selected_index']
+        if path not in lineage or not isinstance(index,int) or lineage[path]!=index:
+            reject('Loaded image records do not retain their approved original acquisition slots.')
+        record['original_source']=originals[index]
+        record['original_source_sha256']=approved[index]['sha256']
 
 
 def _reconcile_v3_image_inventory(session, config):
@@ -240,7 +318,8 @@ def _reconcile_v3_image_inventory(session, config):
             verify_input_content_records(source_content)
             records.append({'path':str(path),'image':image,'time':stamp,'state':state,'windows':windows,
                             'timestamp_semantics':'exposure_centroid' if windows else info.get('timestamp_semantics','unknown'),'selected_index':selected_indices[index], 'metadata_index':index,
-                            'source_content_records':source_content, 'beam_gap_audits':beam_evidence.get('beam_gap_audits') or ([beam_evidence['beam_gap_audit']] if beam_evidence.get('beam_gap_audit') else [])})
+                            'source_content_records':source_content, 'beam_gap_audits':beam_evidence.get('beam_gap_audits') or ([beam_evidence['beam_gap_audit']] if beam_evidence.get('beam_gap_audit') else []),
+                            'ob_footprint':beam_evidence.get('ob_footprint')})
         except Exception as exc:
             # A permissive inventory covers failed payloads, never changed
             # content or broken advertised scientific support/evidence.
@@ -251,7 +330,7 @@ def _reconcile_v3_image_inventory(session, config):
             if getattr(exc,'code',None)=='SOURCE_STATE_INVALID' and required_support:
                 raise
             if getattr(exc,'code',None) in {'SOURCE_STATE_REQUIRED','SOURCE_STATE_CHANGED',
-                    'BEAM_DISRUPTION_EVIDENCE_INVALID','BEAM_EVENT_TIMING_UNKNOWN','BEAM_EVENT_TIMING_INVALID','DOSE_CONTRACT_INVALID',
+                    'BEAM_DISRUPTION_EVIDENCE_INVALID','BEAM_EVENT_TIMING_UNKNOWN','BEAM_EVENT_TIMING_INVALID','DOSE_CONTRACT_INVALID','OB_FOOTPRINT_SUPPORT_INVALID',
                     'TIMEZONE_REQUIRED','TIMEZONE_INVALID','DST_AMBIGUOUS','DST_NONEXISTENT','DST_FOLD_INVALID','EXPOSURE_WINDOW_INVALID','EXPOSURE_WINDOWS_OVERLAP','EXPOSURE_DURATION_MISMATCH','SOURCE_CONTENT_CHANGED'}:
                 raise
             failed.append({'source':str(path),'reason':str(exc),'code':getattr(exc,'code',str(exc).split(':',1)[0])})
@@ -277,11 +356,62 @@ def _reconcile_v3_image_inventory(session, config):
     if len({record['image'].shape for record in records}) != 1:
         raise ValueError('Selected image shapes differ.')
     records.sort(key=lambda record:record['selected_index'])
+    from ..preflight import validate_camera_hot_pixel_scope
+    camera = validate_camera_hot_pixel_scope(session.config, dataset=dataset, products=products,
+        experiment=artifacts.get('experiment'))
+    camera_evidence = None
+    if camera is not None:
+        camera_mask, camera_evidence = camera
+        _validate_camera_application_lineage(session,camera_evidence,original_selected,selected,
+            selected_indices,records,failed,allow_partial)
+        fixed_mask = np.asarray(camera_mask, dtype=bool)
+        from ..time_contract import ContractError
+        if fixed_mask.shape != records[0]['image'].shape:
+            raise ContractError('CAMERA_MASK_GRID_MISMATCH', 'Approved camera coordinates do not match the native processing grid.')
+        frame_only_coordinates = camera_evidence.get('frame_only_coordinates_yx', {})
+        changed = []
+        for record in records:
+            image, state = record['image'], record['state']
+            coordinates = frame_only_coordinates.get(str(record['selected_index']), [])
+            camera_mask = fixed_mask.copy()
+            if coordinates:
+                y, x = np.asarray(coordinates, dtype=np.intp).T
+                camera_mask[y, x] = True
+            eligible, imputed, masked, invalid = pixel_support(image, state)
+            record['original_state'] = state
+            record['supported_before_camera_mask'] = bool(eligible.any())
+            original_signal = float(np.sum(image[eligible], dtype=np.float64))
+            removed_signal = float(np.sum(image[eligible & camera_mask], dtype=np.float64))
+            changed.append({'source':record['path'], 'original_source':record['original_source'],
+                'original_source_sha256':record['original_source_sha256'],'selected_source_index':record['selected_index'],
+                'newly_excluded_measured_pixels':int((eligible & ~imputed & camera_mask).sum()),
+                'eligible_pixels_before':int(eligible.sum()), 'eligible_pixels_after':int((eligible & ~camera_mask).sum()),
+                'geometric_excluded_pixels':int(camera_mask.sum()), 'nominal_pixels':int(image.size),
+                **({'fixed_excluded_pixels':int(fixed_mask.sum()),
+                    'additional_frame_excluded_pixels':int((camera_mask & ~fixed_mask).sum())}
+                   if frame_only_coordinates else {}),
+                'removed_signal':removed_signal, 'original_eligible_signal':original_signal,
+                'removed_signal_fraction':removed_signal / original_signal if original_signal else None})
+            record['state'] = {**(state if isinstance(state, dict) else {}),
+                'invalid':invalid, 'imputed':imputed, 'masked_out':masked | camera_mask,
+                'reason_CAMERA_HOT_PIXEL':camera_mask}
+            footprint = ob_masks(state, image.shape)
+            if footprint is not None:
+                first, first_imputed = first_control(image, state, footprint)
+                kept = eligible & ~camera_mask
+                record['state'].update(footprint_state(target_area(state, footprint), np.where(~(masked | camera_mask), first, np.nan),
+                    first_imputed, kept & footprint['ob_measured'], kept & footprint['ob_extrapolated'],
+                    externally_checked=footprint['ob_externally_checked']))
+            image[camera_mask] = np.nan
+        camera_evidence = {**camera_evidence, 'application':{
+            'stage':'after_correction_before_gamma_crop_merge', 'reason':'CAMERA_HOT_PIXEL',
+            'quantity':quantity, 'frames':changed}}
     groups = [[i for i, record in enumerate(records) if start <= record['selected_index'] < start + frame_merge]
               for start in range(0, len(original_selected), frame_merge)]
     return {'records':records,'failed':failed,'selected':selected,'quantity':quantity,'method':method,
             'frame_merge':frame_merge,'source_inventory':source_inventory,'allow_partial':allow_partial,
             'original_selected':original_selected, 'groups':groups,
+            'camera_hot_pixel_mask':camera_evidence,
             'normalization_basis':artifacts.get('normalization_basis') or loaded_dose_basis}
 
 
@@ -316,6 +446,16 @@ def _validate_reconciled_image_declarations(inventory, config):
     spatial_factor=int(config.get('spatial_pixel_merge',1))
     if spatial_factor<1 or min(shape)<spatial_factor:
         raise ContractError('SPATIAL_FACTOR_INVALID','Spatial merge factor must be positive and no larger than the selected image/crop.')
+    if inventory.get('camera_hot_pixel_mask'):
+        for record in records:
+            image, state = record['image'], record['state']
+            eligible = pixel_support(image, state)[0]
+            if all(crop.get(key) is not None for key in ('r0','x0','y0')):
+                eligible = eligible[max(0,y0-radius):y0+radius,max(0,x0-radius):x0+radius]
+            height, width = eligible.shape
+            eligible = eligible[:height-height % spatial_factor,:width-width % spatial_factor]
+            if record.get('supported_before_camera_mask') and not eligible.any():
+                raise ContractError('CAMERA_MASK_EMPTY_SUPPORT', 'The approved camera mask and crop/bin geometry empty an otherwise supported frame; choose a different processing alternative or review the mask.')
     planned_times=[]
     if frame_merge>1:
         for indices in inventory['groups']:
@@ -356,7 +496,8 @@ def validate_image_declarations(session, config=None):
     return {'selected_sources':list(map(str,inventory['selected'])),
         'successful_sources':[record['path'] for record in inventory['records']],
         'failed_sources':inventory['failed'],'representative_times':times,
-        'quantity':inventory['quantity'],'read_only':True}
+        'quantity':inventory['quantity'],'read_only':True,
+        **({'camera_hot_pixel_mask':inventory['camera_hot_pixel_mask']} if inventory.get('camera_hot_pixel_mask') else {})}
 
 
 def _load_v3_images(session, config):
@@ -372,23 +513,30 @@ def _load_v3_images(session, config):
     source_inventory,allow_partial=inventory['source_inventory'],inventory['allow_partial']
     source_content_records=list(artifacts.get('source_content_records',[]))+[
         row for record in records for row in record['source_content_records']]
+    camera_evidence=inventory.get('camera_hot_pixel_mask')
+    if camera_evidence:
+        source_content_records.extend(camera_evidence.get('source_content_records', []))
+        source_content_records.append({'role':'approved_camera_hot_pixel_mask',
+            'path':str(Path(config['camera_hot_pixel_mask_path']).resolve()),
+            'sha256':config['camera_hot_pixel_mask_sha256']})
     images=[record['image'] for record in records];times=[record['time'] for record in records]
     paths=[record['path'] for record in records];states=[record['state'] for record in records]
     source_groups=[[{'source_name':Path(record['path']).name,'sha256':file_digest(record['path']),
         'selected_source_index':record['selected_index'],
+        **({'ob_footprint':record['ob_footprint']} if record.get('ob_footprint') else {}),
         **({'beam_gap_audits':record['beam_gap_audits']} if record.get('beam_gap_audits') else {})}] for record in records]
     windows=[record['windows'] for record in records];semantics=[record['timestamp_semantics'] for record in records]
     source_count=len(images)
-    original_states=list(states);original_windows=list(windows)
+    original_states=[record.get('original_state',record['state']) for record in records];original_windows=list(windows)
     report=None;filter_message=''
     if config.get('white_spot_enabled',False):
         settings=filter_settings(config)
         filtered=[];changed_records=[]
         for image,state,path in zip(images,states,paths):
-            output,changed,stats=remove_white_spots(image,**{key:value for key,value in settings.items() if key!='enabled'})
+            output,changed,stats,footprint=filter_footprint_frame(image,state,**{key:value for key,value in settings.items() if key!='enabled'})
             _,imputed,masked,invalid=pixel_support(image,state)
             output[invalid | masked]=np.nan
-            states[len(filtered)]={**state,'imputed':imputed | changed,'imputed_white_spot':changed,'invalid':invalid,'masked_out':masked}
+            states[len(filtered)]={**state,**footprint,'imputed':imputed | changed,'imputed_white_spot':changed,'invalid':invalid,'masked_out':masked}
             filtered.append(output);changed_records.append({'source':path,'changed_yx':np.argwhere(changed).tolist(),**stats})
         images=filtered
         # Audit follows completed inventory reconciliation; no invalid pixel is repaired.
@@ -473,6 +621,7 @@ def _load_v3_images(session, config):
          'source_image_pixel_states':original_states,'source_image_exposure_windows':original_windows,
          'source_inventory':inventory,'white_spot_report':report,'image_source_groups':source_groups,
          'source_content_records':source_content_records,
+         **({'camera_hot_pixel_mask':camera_evidence} if camera_evidence else {}),
          **({'normalization_basis':normalization_basis} if normalization_basis else {}),
          'nci_calibrated':quantity.get('kind')=='calibrated_thickness','image_unit':quantity.get('unit','')})
 
@@ -485,9 +634,12 @@ class ImageLoadSection(PipelineSection):
                        "image_pixel_states", "image_exposure_windows", "source_inventory", "image_quantity")
     produces = ("image_times", "image_stack", "image_paths", "source_tiff_count", "white_spot_report", "image_exposure_bounds", "image_pixel_states", "image_contributor_counts",
                 "image_exposure_windows", "image_timestamp_semantics", "image_quantity", "image_source_groups", "source_inventory",
-                "source_image_pixel_states", "source_image_exposure_windows", "normalization_basis", "image_unit")
+                "source_image_pixel_states", "source_image_exposure_windows", "normalization_basis", "image_unit", "camera_hot_pixel_mask")
 
     def run(self, session, config):
+        from ..preflight import validate_camera_hot_pixel_scope
+        validate_camera_hot_pixel_scope(session.config, dataset=session.artifacts.get('dataset'),
+            products=session.artifacts.get('source_products'), experiment=session.artifacts.get('experiment'))
         from .. import dose_normalization as dose_contract
         if int(config.get('frames_per_merge',1))>1:
             paths=session.artifacts.get('analysis_image_paths') or session.artifacts.get('corrected_image_paths') or [p.path for p in session.artifacts.get('source_products',[])]
@@ -688,18 +840,25 @@ class AveragingSection(PipelineSection):
             from ..average_collection import validate_collection_basis
             validate_collection_basis(saved_basis,analysis_root,session.artifacts.require('experiment'),
                 session.section_config('project').get('variant') or 'default',session.section_config('project').get('analysis_name',''))
-        from ..pixel_states import is_beam_disruption
-        average_audits=[audit for group in (session.artifacts.get('image_source_groups') or [])
-            for member in group for audit in member.get('beam_gap_audits',[])]
+        from ..pixel_states import is_beam_disruption, frame_footprint_evidence, image_beam_evidence, validate_saved_footprint
+        members = [member for group in (session.artifacts.get('image_source_groups') or []) for member in group]
+        average_audits=[audit for member in members for audit in member.get('beam_gap_audits',[])]
+        footprint = (frame_footprint_evidence(members, fallback=saved_basis.get('ob_footprint'))
+                     if average_state is not None and 'ob_target' in average_state else None)
+        validate_saved_footprint(average_state, average.shape, footprint)
         average_disrupted=is_beam_disruption(average_state) and any(a.get('action')=='beam_disruption' for a in average_audits)
         average_storage=np.zeros_like(average) if average_disrupted else average
         if output_path.is_file():
             previous_basis=dose_contract.image_basis(output_path)
-            if dose_contract.FIELD in saved_basis or dose_contract.FIELD in previous_basis:
+            previous_footprint=image_beam_evidence(output_path).get('ob_footprint')
+            if footprint!=previous_footprint:
+                raise ValueError('OB_FOOTPRINT_OUTPUT_CONFLICT: existing average uses different footprint evidence. Choose a new Analysis name.')
+            if dose_contract.FIELD in saved_basis or dose_contract.FIELD in previous_basis or footprint:
                 from ..time_contract import ContractError
-                if (dose_contract.FIELD not in saved_basis or dose_contract.FIELD not in previous_basis
-                        or dose_contract.image_metadata(previous_basis)!=dose_contract.image_metadata(saved_basis)
-                        or not np.array_equal(tifffile.imread(output_path),np.asarray(average_storage,np.float32),equal_nan=True)):
+                different_dose = (dose_contract.FIELD in saved_basis or dose_contract.FIELD in previous_basis) and (
+                    dose_contract.FIELD not in saved_basis or dose_contract.FIELD not in previous_basis
+                    or dose_contract.image_metadata(previous_basis)!=dose_contract.image_metadata(saved_basis))
+                if different_dose or not np.array_equal(tifffile.imread(output_path),np.asarray(average_storage,np.float32),equal_nan=True):
                     raise ContractError('DOSE_OUTPUT_CONFLICT','Existing average has a different or unproved normalized result. Choose a new Analysis name; prior files are preserved.')
                 expected_support=({**average_state,'nominal_count':np.asarray(average_counts.nominal_count),
                     'valid_count':average_counts.valid_count,'imputed_count':average_counts.imputed_count} if average_state is not None else None)
@@ -717,6 +876,10 @@ class AveragingSection(PipelineSection):
         if average_audits:
             from ..handover import file_digest
             inline.update(beam_gap_audits=average_audits,validity_required=True,beam_disruption=average_disrupted,
+                validity_sha256=file_digest(str(output_path)+'.validity.npz'))
+        if footprint:
+            from ..handover import file_digest
+            inline.update(ob_footprint=footprint,validity_required=True,
                 validity_sha256=file_digest(str(output_path)+'.validity.npz'))
         tifffile.imwrite(output_path, average_storage.astype(np.float32),**({'description':json.dumps(inline)} if inline else {}))
         collection = None
@@ -749,11 +912,16 @@ class ImageMeasurementSection(PipelineSection):
     id = "image_measurements"
     title = "Image measurements"
     requires = ("image_stack",)
-    optional_inputs = ("nci_calibrated",)
-    produces = ("image_metric_values", "image_metric_label", "measurement_roi")
+    optional_inputs = ("nci_calibrated", "image_pixel_states", "image_times", "pixel_size_um", "image_unit")
+    produces = ("image_metric_values", "image_metric_label", "measurement_roi", "measurement_mask",
+                "image_metrics_table", "measurement_columns", "measurement_labels")
 
     def run(self, session, config):
         images = session.artifacts.require("image_stack")
+        states = session.artifacts.get("image_pixel_states") or []
+        if any(isinstance(state, dict) and "ob_target" in state for state in states):
+            from ..measurements import SpatialMeasurementsSection
+            return SpatialMeasurementsSection().run(session, config)
         roi = config.get("roi") or {}
         r0, x0, y0 = roi.get("r0"), roi.get("x0"), roi.get("y0")
         values = []

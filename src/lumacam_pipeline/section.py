@@ -230,6 +230,7 @@ class PipelineSession:
                 if selected_paths is None:
                     selected_paths=[p.path for p in self.artifacts.get('source_products',[]) if not getattr(p,'aggregate',False)]
                 defer_new_image_snapshot=(FIELD in (self.artifacts.get('normalization_basis') or {})
+                    or bool(config.get('camera_hot_pixel_mask_path'))
                     or any(advertises_new_input(path) for path in selected_paths))
             if (self.config.get('workflow', {}).get('role') == 'processing' and section_id != 'project'
                     and not own_dose_active(self.config) and not defer_new_image_snapshot):
@@ -250,7 +251,8 @@ class PipelineSession:
                 record_success(self, section_id)
         except Exception as exc:
             outcome = SectionOutcome(section_id, SectionState.FAILED, f"{type(exc).__name__}: {exc}")
-            if str(getattr(exc,'code','')).startswith('DOSE_') or getattr(exc,'code',None)=='CORRECTION_DTYPE_RANGE':
+            code = str(getattr(exc, 'code', ''))
+            if code.startswith(('DOSE_', 'CAMERA_MASK_')) or code == 'CORRECTION_DTYPE_RANGE':
                 self.outcomes[section_id]=outcome
                 return outcome  # A blocked basis must preserve existing reports too.
         self.outcomes[section_id] = outcome

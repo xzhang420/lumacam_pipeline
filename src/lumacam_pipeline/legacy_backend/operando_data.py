@@ -12,6 +12,7 @@ import warnings
 import hashlib
 import io
 from decimal import Decimal, localcontext
+from ..beam_log import load_obint_beam_log, save_obint_beam_log
 from ..beam_warnings import beam_operation, record_beam_averaging, normalized_beam_folds
 from ..pixel_states import read_pixel_states, result_pixel_states, state_details
 from ..products import is_all_runs_sum
@@ -2317,6 +2318,7 @@ def correct_and_save_tiff(
     mean_tpx_modified_time=None, reference_image=None, reference_thickness_um=1.0,
     compute_dtype=np.float32, output_dtype=np.float32,
     *, scientific_policy="legacy", return_details=False, reference_imputed=None, normalization_basis=None, beam_gap_audit=None,
+    reference_footprint=None, reference_first_measured=None, reference_first_imputed=None, footprint_metadata=None,
 ):
     """Correct one exact source and retain missing denominators and reason masks.
 
@@ -2334,7 +2336,10 @@ def correct_and_save_tiff(
         source_states,state_records=read_pixel_states(src_path,img,return_content_records=True)
         source_content_records.extend(state_records)
     result = correct_array(img, correction_factor, reference=reference_image,
-                           reference_thickness=reference_thickness_um, reference_imputed=reference_imputed,source_states=source_states)
+                           reference_thickness=reference_thickness_um, reference_imputed=reference_imputed, source_states=source_states,
+                           **({"reference_footprint": reference_footprint,
+                               "reference_first_measured": reference_first_measured,
+                               "reference_first_imputed": reference_first_imputed} if reference_footprint is not None else {}))
     result['source_content_records']=source_content_records
     if scientific_policy == "v3" and not result["valid_mask"].any():
         raise ContractError("FRAME_ALL_INVALID", "Correction leaves no valid pixel.", source=str(src_path),
@@ -2361,7 +2366,9 @@ def correct_and_save_tiff(
                    "pixel_state": {"valid": int(result["valid_mask"].sum()),
                                    "imputed": int(result["imputed_mask"].sum()),
                                    "invalid_reasons": {key: int(mask.sum()) for key, mask in result["invalid_reasons"].items()}}}
-    if scientific_policy == 'v3' and beam_gap_audit:
+    if footprint_metadata:
+        description["ob_footprint"] = footprint_metadata
+    if scientific_policy == 'v3' and (beam_gap_audit or footprint_metadata):
         result['validity_path'] = _save_pixel_validity(dst_path, result)
         description['validity_required'] = True
         description['validity_sha256'] = hashlib.sha256(Path(result['validity_path']).read_bytes()).hexdigest()
@@ -2372,7 +2379,8 @@ def correct_and_save_tiff(
     return result if return_details else None
 
 
-def _save_beam_disruption(src_path, dst_path, row, output_dtype, normalization_basis):
+def _save_beam_disruption(src_path, dst_path, row, output_dtype, normalization_basis, *,
+                          reference_footprint=None, footprint_metadata=None):
     """Intentional invalid black product for a readable bounded-rejected sample."""
     from lumacam_pipeline.beam_contract import validate_bounded_audit
     audit = row['beam_gap_audit']
@@ -2398,6 +2406,14 @@ def _save_beam_disruption(src_path, dst_path, row, output_dtype, normalization_b
         'source_sha256': hashlib.sha256(raw).hexdigest(),
         'exposure_windows': row['exposure_windows'], 'AcquisitionTime': row['time'].isoformat() if row['time'] else None,
         'normalization_basis': normalization_basis}
+    if footprint_metadata:
+        from ..ob_support import footprint_state
+
+        zeros = np.zeros(shape, bool)
+        target = reference_footprint["ob_target"]
+        result["masked_out_mask"] = masked | ~target
+        result["pixel_state_details"] = footprint_state(target, np.full(shape, np.nan), zeros, zeros, zeros)
+        metadata["ob_footprint"] = footprint_metadata
     result['validity_path'] = _save_pixel_validity(dst_path, result)
     metadata['validity_sha256'] = hashlib.sha256(Path(result['validity_path']).read_bytes()).hexdigest()
     tags = [(65000, 's', 0, row['time'].isoformat(), False)] if row['time'] else []
@@ -2703,7 +2719,9 @@ def intensity_correct_experiment(
     verbose=True,
     final_subfolder="final",
     *, scientific_policy="legacy", allow_partial=False, return_details=False,
-    reference_imputed=None, dose_normalization=None, output_quantity_kind=None, **contract_options,
+    reference_imputed=None, dose_normalization=None, output_quantity_kind=None,
+    reference_footprint=None, reference_first_measured=None, reference_first_imputed=None, footprint_metadata=None,
+    **contract_options,
 ):
     """Apply available beam/OB corrections to legacy or version-2 NCI images.
 
@@ -2733,7 +2751,8 @@ def intensity_correct_experiment(
             'experiment':layout['experiment'],
             "sources":dose_contract.frame_records(plan, reference_beam_integral_per_minute,allow_missing=True),
             "reference": hashlib.sha256(np.asarray(reference_image).tobytes()).hexdigest() if reference_image is not None else None,
-            "reference_thickness_um":reference_thickness_um,"output_dtype":str(np.dtype(corrected_output_dtype))})
+            "reference_thickness_um":reference_thickness_um,"output_dtype":str(np.dtype(corrected_output_dtype)),
+            **({"ob_footprint": footprint_metadata} if footprint_metadata else {})})
         dose_contract.protect_directory(output_dir, execution_identity)
         if not np.issubdtype(np.dtype(corrected_output_dtype),np.floating):
             raise ContractError('CORRECTION_DTYPE_INVALID','Own-dose output requires a floating dtype; no correction files were written.')
@@ -2769,7 +2788,8 @@ def intensity_correct_experiment(
             normalization_basis["reference_dose_estimated"] = applied_dose_basis.get("reference_dose_estimated",False)
         try:
             if row.get("beam_gap_audit", {}).get("action") == "beam_disruption":
-                detail = _save_beam_disruption(row["source_path"], dst, row, corrected_output_dtype, normalization_basis)
+                detail = _save_beam_disruption(row["source_path"], dst, row, corrected_output_dtype, normalization_basis,
+                    reference_footprint=reference_footprint, footprint_metadata=footprint_metadata)
             else:
                 detail = correct_and_save_tiff(src_path=row["source_path"], dst_path=dst,
                 correction_factor=row["relative_factor"], acquisition_time=row["time"],
@@ -2777,7 +2797,9 @@ def intensity_correct_experiment(
                 reference_image=reference_image, reference_thickness_um=reference_thickness_um,
                 compute_dtype=compute_dtype, output_dtype=corrected_output_dtype,
                 scientific_policy=scientific_policy, return_details=True, reference_imputed=reference_imputed,
-                normalization_basis=normalization_basis, beam_gap_audit=row.get("beam_gap_audit"))
+                normalization_basis=normalization_basis, beam_gap_audit=row.get("beam_gap_audit"),
+                reference_footprint=reference_footprint, reference_first_measured=reference_first_measured,
+                reference_first_imputed=reference_first_imputed, footprint_metadata=footprint_metadata)
         except Exception as exc:
             if scientific_policy != "v3":
                 raise
@@ -3150,28 +3172,6 @@ def find_nearest_image_indices(event_times, img_datetimes):
 # =============================================================================
 # High-level pipeline function (fixed)
 # =============================================================================
-def save_obint_beam_log(beam_log, path):
-    """Persist OBINT correction beam-log rows for later inspection."""
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    df = pd.DataFrame(beam_log)
-    if not df.empty and "time" in df.columns:
-        df["time"] = pd.to_datetime(df["time"]).dt.strftime("%Y-%m-%d %H:%M:%S.%f")
-    df.to_csv(path, index=False)
-    return path
-
-
-def load_obint_beam_log(path):
-    """Load a persisted OBINT correction beam log."""
-    if not os.path.isfile(path):
-        return []
-    df = pd.read_csv(path)
-    if df.empty:
-        return []
-    if "time" in df.columns:
-        df["time"] = pd.to_datetime(df["time"], errors="coerce")
-    return df.to_dict("records")
-
-
 @beam_operation
 def compute_obint_beam_log(
     exp_dir,
@@ -3255,7 +3255,8 @@ def run_operando_pipeline(
     processed_reference_path=None,
     *, scientific_policy="legacy", allow_partial=False, prepared_reference_metadata=None,
     nominal_exposure_seconds=None, normalization_compatibility=None, beam_enabled=None, output_quantity_kind=None,
-    plan_only=False,expected_execution_id=None, **contract_options,
+    plan_only=False,expected_execution_id=None, compact_beam_log=True, ob_footprint_recipe=None,
+    expected_footprint_identity=None, footprint_config=None, **contract_options,
 ):
     """
     Run the full obint-correction workflow for one experiment.
@@ -3266,6 +3267,9 @@ def run_operando_pipeline(
     3. Collects auto-named uncorrected TIFF copies for provenance
     4. Applies beam and reference normalization to the auto-named corrected images
     5. Writes a JSON metadata manifest describing the correction settings
+
+    The detailed beam log uses gzip JSON. Pass ``compact_beam_log=False`` to
+    also export a separate CSV containing per-image scalars.
 
     Returns
     -------
@@ -3281,7 +3285,27 @@ def run_operando_pipeline(
     reference_dir = clean_optional_path(reference_dir)
     reference_beamhistory_path = clean_optional_path(reference_beamhistory_path)
     processed_reference_path = clean_optional_path(processed_reference_path)
+    from .. import ob_footprint_io as footprint
+    if ob_footprint_recipe:
+        if scientific_policy != "v3":
+            raise ContractError("OB_FOOTPRINT_POLICY_REQUIRED", "Footprint correction requires scientific policy v3.")
+        if not (reference_dir or processed_reference_path):
+            raise ContractError("OB_FOOTPRINT_REFERENCE_REQUIRED", "Select a raw or prepared OB reference.")
+        if footprint_config is None:
+            footprint_config = {
+                "workflow": {"scientific_policy": "v3"},
+                "corrections": {"ob_footprint_recipe": ob_footprint_recipe,
+                    "beamhistory_path": beamhistory_path, "beam_enabled": beam_enabled,
+                    "reference_bin_y": reference_bin_y, "reference_bin_x": reference_bin_x,
+                    "reference_final_subfolder": reference_final_subfolder,
+                    "nominal_exposure_seconds": nominal_exposure_seconds, "tpx_time": tpx_time,
+                    "n_tpx_per_image": n_tpx_per_image, "clip_reference": clip_ob_to_small_roi_p5,
+                    "reference_clip_roi": ob_clip_roi, "reference_clip_percentile": ob_clip_percentile},
+                "timing": contract_options,
+            }
     if scientific_policy != "v3" and processed_reference_path:
+        if footprint.has_footprint(processed_reference_path):
+            raise ContractError("OB_FOOTPRINT_POLICY_REQUIRED", "This prepared reference requires a matching v3 footprint recipe.")
         dose_contract.reject_new_input(processed_reference_path, prepared_reference_metadata)
     if scientific_policy=="v3":
         if beam_enabled is True and beamhistory_path is None:
@@ -3299,6 +3323,11 @@ def run_operando_pipeline(
     if scientific_policy=="v3" and processed_reference_path is not None:
         from ..prepared_inputs import prepared_normalization,validate_prepared_beam_basis
         prepared_normalization_metadata=prepared_normalization(processed_reference_path,role="reference",declaration=prepared_reference_metadata,beam_enabled=beamhistory_path is not None)
+        prepared_binding = prepared_normalization_metadata.get("ob_footprint")
+        if bool(ob_footprint_recipe) != bool(prepared_binding):
+            raise ContractError("PREPARED_OB_FOOTPRINT_INVALID", "A prepared reference and its active recipe must use the same footprint operation.")
+        if prepared_binding:
+            footprint.validate_binding(processed_reference_path, prepared_binding, footprint_config)
         prepared_beam_basis=validate_prepared_beam_basis(prepared_normalization_metadata,
             beam_enabled=beamhistory_path is not None,normalization_compatibility=normalization_compatibility)
         recorded=prepared_normalization_metadata.get("reference_beam_integral_per_minute")
@@ -3362,6 +3391,7 @@ def run_operando_pipeline(
     reference_details = None
     reference_inventory = None
     ref_series = []
+    footprint_binding = None
     if processed_reference_path is not None:
         if not os.path.isfile(processed_reference_path):
             raise ValueError(
@@ -3382,18 +3412,38 @@ def run_operando_pipeline(
             imputed_reference=np.zeros(valid_reference.shape,bool)
             mask_path=str(processed_reference_path)+".validity.npz"
             if os.path.isfile(mask_path):
-                with np.load(mask_path,allow_pickle=False) as states:
+                mask_bytes = Path(mask_path).read_bytes()
+                if ob_footprint_recipe and hashlib.sha256(mask_bytes).hexdigest() != prepared_normalization_metadata["validity_sha256"]:
+                    raise ContractError("SOURCE_CONTENT_CHANGED", "Footprint validity changed during decoding.")
+                with np.load(io.BytesIO(mask_bytes), allow_pickle=False) as states:
                     valid_reference &= states["valid"] & ~states["masked_out"]
                     imputed_reference |= states["imputed"] & valid_reference
+            elif ob_footprint_recipe:
+                raise ContractError("SOURCE_CONTENT_CHANGED", "Prepared footprint validity is no longer available.")
             processed_reference_image[~valid_reference]=np.nan
             reference_details={"image":processed_reference_image,"valid_mask":valid_reference,"imputed_mask":imputed_reference,
                 "preparation":dict(prepared_normalization_metadata.get("preparation",{}))}
+            if ob_footprint_recipe:
+                footprint_binding, maps = footprint.read_artifact(processed_reference_path, expected=prepared_binding)
+                if hashlib.sha256(reference_bytes).hexdigest() != footprint_binding["image_sha256"]:
+                    raise ContractError("SOURCE_CONTENT_CHANGED", "The prepared footprint changed during loading.")
+                reference_details.update(ob_footprint=footprint_binding, maps=maps,
+                    pixel_state_details={name: maps[name] for name in footprint.FOOTPRINT_MASKS})
+                reference_content_records.extend(footprint.artifact_records(processed_reference_path)[1:])
+                reference_content_records.extend(row for row in footprint_binding["source_content_records"]
+                                                 if Path(row["path"]).is_file())
         if processed_reference_image.ndim != 2:
             raise ValueError(
                 "Prepared reference image must be a 2D TIFF; "
                 f"got shape {processed_reference_image.shape}."
             )
         ref_series = [processed_reference_path]
+    elif reference_dir is not None and ob_footprint_recipe:
+        reference_details, reference_inventory = footprint.prepare_reference(footprint_config, reference_dir,
+            beam_path=reference_beamhistory_path, target_dose=reference_beam_integral_per_minute, file_filter=file_filter)
+        processed_reference_image = reference_details["image"]
+        footprint_binding = reference_details["ob_footprint"]
+        ref_series = reference_inventory["successful_sources"]
     elif reference_dir is not None:
         print("Loading reference images...")
         reference_inventory = load_reference_image_series(
@@ -3427,7 +3477,11 @@ def run_operando_pipeline(
     else:
         print("No reference image path supplied; skipped OB/reference correction.")
     ob_clip_threshold = None
-    if clip_ob_to_small_roi_p5 and processed_reference_image is not None:
+    if footprint_binding:
+        if expected_footprint_identity and footprint_binding["identity"] != expected_footprint_identity:
+            raise ContractError("SOURCE_CONTENT_CHANGED", "The effective footprint reference changed after admission.")
+        footprint.validate_sample_grid(layout, processed_reference_image.shape, file_filter)
+    elif clip_ob_to_small_roi_p5 and processed_reference_image is not None:
         before_clip=processed_reference_image.copy() if scientific_policy=="v3" else None
         processed_reference_image, ob_clip_threshold = clip_image_to_circular_roi_percentile(
             processed_reference_image,
@@ -3458,6 +3512,8 @@ def run_operando_pipeline(
         compared=[{"nominal_effective_exposure_s":row["nominal_effective_exposure_s"] or nominal_exposure_seconds} for row in sample_plan]
         if prepared_normalization_metadata is not None:
             compared.append(prepared_normalization_metadata)
+        elif reference_dir is not None and Path(reference_dir).is_file() and footprint_binding:
+            compared.append({"nominal_effective_exposure_s": nominal_exposure_seconds})
         elif reference_dir is not None:
             _,reference_plan,_=_correction_plan(reference_dir,beamhistory_path=reference_beamhistory_path,
                 tpx_time=tpx_time,reference_beam_integral_per_minute=reference_beam_integral_per_minute,
@@ -3487,6 +3543,7 @@ def run_operando_pipeline(
             "reference_thickness_um":reference_thickness_um,"dtype":str(np.dtype(corrected_output_dtype)),
             'compute_dtype':str(np.dtype(compute_dtype)),'quantity_kind':output_quantity_kind,
             'reference_bins':[reference_bin_y,reference_bin_x],
+            **({"ob_footprint_identity": footprint_binding["identity"]} if footprint_binding else {}),
             'clipping':{'enabled':bool(clip_ob_to_small_roi_p5),'roi':ob_clip_roi if clip_ob_to_small_roi_p5 else None,
                 'percentile':float(ob_clip_percentile) if clip_ob_to_small_roi_p5 else None}})
         if expected_execution_id is not None and execution_identity!=expected_execution_id:
@@ -3496,7 +3553,24 @@ def run_operando_pipeline(
             raise ContractError('CORRECTION_DTYPE_INVALID','Own-dose output requires a floating dtype; no correction files were written.')
     if plan_only:
         return {**dose_evidence,'read_only':True,'execution_id':execution_identity,
-            'reference_beam_integral_per_minute':reference_beam_integral_per_minute}
+            'reference_beam_integral_per_minute':reference_beam_integral_per_minute,
+            **({"ob_footprint": footprint_binding} if footprint_binding else {})}
+    from ..beam_log import BEAM_LOG_FILENAME, SCALAR_BEAM_LOG_FILENAME, export_beam_log_scalars, write_processing_beam_log
+    from ..beam_log_reference import published_beam_log_digest
+
+    if metadata_path is None:
+        metadata_path = os.path.join(results_dir, "processing", "processing_metadata.json")
+    processing_dir = Path(os.path.abspath(metadata_path)).parent
+    beam_log_path = processing_dir / BEAM_LOG_FILENAME
+    expected_beam_log = published_beam_log_digest(results_dir, beam_log_path, metadata_path=metadata_path)
+    footprint_metadata = None
+    if footprint_binding:
+        if not np.issubdtype(np.dtype(corrected_output_dtype), np.floating):
+            raise ContractError("CORRECTION_DTYPE_INVALID", "Footprint correction requires a floating dtype.")
+        artifact_path = processing_dir / footprint_binding["artifact"]
+        footprint_binding = footprint.write_artifact(artifact_path, reference_details)
+        reference_content_records.extend(footprint.artifact_records(artifact_path, required=True))
+        footprint_metadata = {key: footprint_binding[key] for key in ("identity", "artifact", "mode")}
     os.makedirs(results_dir, exist_ok=True)
     os.makedirs(output_dir, exist_ok=True)
 
@@ -3530,6 +3604,10 @@ def run_operando_pipeline(
         reference_imputed=reference_details["imputed_mask"] if scientific_policy == "v3" and reference_details else None,
         **({"dose_normalization":executed_dose_basis} if executed_dose_basis else {}),
         output_quantity_kind=output_quantity_kind,
+        **({"reference_footprint": reference_details["pixel_state_details"],
+            "reference_first_measured": reference_details["maps"]["first_measured_control"],
+            "reference_first_imputed": reference_details["maps"].get("first_measured_imputed"),
+            "footprint_metadata": footprint_metadata} if footprint_binding else {}),
         **contract_options,
     )
     beam_log = correction_summary["beam_log"] if scientific_policy == "v3" else correction_summary
@@ -3553,11 +3631,7 @@ def run_operando_pipeline(
     if scientific_policy == 'v3':
         _refresh_bounded_support_summary(correction_summary)
 
-    if metadata_path is None:
-        metadata_path = os.path.join(results_dir, "processing", "processing_metadata.json")
-    processing_dir = os.path.dirname(os.path.abspath(metadata_path))
-    beam_log_path = os.path.join(processing_dir, "obint_beam_log.csv")
-    save_obint_beam_log(beam_log, beam_log_path)
+    beam_log_record = write_processing_beam_log(beam_log, metadata_path, expected_sha256=expected_beam_log)
     timing_sources = sorted({
         str(row.get("exposure_timing_source"))
         for row in beam_log
@@ -3568,16 +3642,6 @@ def run_operando_pipeline(
         for row in beam_log
         for path in row.get("timing_metadata_paths", [])
     })
-    # Keep the complete source-level averaging contract in saved metadata,
-    # deduplicated across frames; the CSV also retains each frame's evidence.
-    beam_provenance = {}
-    for row in beam_log:
-        provenance = row.get("beam_provenance")
-        if provenance:
-            identity = json.dumps({key: provenance.get(key) for key in
-                ("source_sha256", "source_timezone", "source_folds", "data_identity")}, sort_keys=True, default=str)
-            beam_provenance[identity] = provenance
-
     write_stage_metadata(
         metadata_path,
         stage_name="obint_correction",
@@ -3608,12 +3672,11 @@ def run_operando_pipeline(
             **({"ignored_normalization_compatibility": bool(normalization_compatibility)} if executed_dose_basis else {}),
             "reference_beam_integral_per_minute": reference_beam_integral_per_minute,
             "ob_clip_threshold": ob_clip_threshold,
-            "beam_log_count": len(beam_log),
-            "beam_log_path": os.path.abspath(beam_log_path),
-            **({"beam_provenance": list(beam_provenance.values())} if scientific_policy == "v3" else {}),
+            **beam_log_record,
             "intensity_correction_applied": intensity_correction_applied,
             "beam_factor_policy":"source_specific" if intensity_correction_applied else "identity_f_equals_one",
             "reference_preparation":reference_details.get("preparation",{}) if isinstance(reference_details,dict) else None,
+            **({"ob_footprint": footprint_binding} if footprint_binding else {}),
             "reference_correction_applied": processed_reference_image is not None,
             "reference_image_count": len(ref_series),
             "timing_sources": timing_sources,
@@ -3624,6 +3687,10 @@ def run_operando_pipeline(
 
     if execution_identity and correction_summary["publication_allowed"]:
         dose_contract.write_receipt(results_dir, execution_identity)
+    beam_log_scalar_path = None
+    if compact_beam_log is False:
+        beam_log_scalar_path = processing_dir / SCALAR_BEAM_LOG_FILENAME
+        export_beam_log_scalars(beam_log, beam_log_scalar_path)
     return {
         **dose_evidence,
         "results_dir": results_dir,
@@ -3631,13 +3698,17 @@ def run_operando_pipeline(
         "uncorrected_dir": uncorrected_dir,
         "reference_beam_integral_per_minute": reference_beam_integral_per_minute,
         "beam_log": beam_log,
-        "beam_log_path": beam_log_path,
+        "beam_log_path": str(beam_log_path),
+        "beam_log_sha256": beam_log_record["beam_log_sha256"],
+        "beam_log_count": beam_log_record["beam_log_count"],
+        "beam_log_scalar_path": str(beam_log_scalar_path) if beam_log_scalar_path else None,
         "metadata_path": metadata_path,
         "source_layout_type": layout["layout_type"],
         "timing_sources": timing_sources,
         "timing_metadata_paths": timing_metadata_paths,
         "intensity_corrected": intensity_correction_applied,
         "reference_corrected": processed_reference_image is not None,
+        **({"ob_footprint": footprint_binding} if footprint_binding else {}),
         **({"source_inventory": {key: value for key, value in correction_summary.items()
                                  if key not in {"beam_log", "image_pixel_states"}},
             "image_pixel_states": correction_summary["image_pixel_states"],
@@ -3655,6 +3726,21 @@ def run_operando_pipeline(
     }
     
     
+
+def write_background_image(path, details, *, footprint_binding=None):
+    """Persist a generated v3 background and bind its advertised pixel states."""
+    validity = _save_pixel_validity(path, details)
+    description = None
+    if footprint_binding:
+        if "ob_target" not in details.get("pixel_state_details", {}):
+            raise ContractError("PREPARED_OB_FOOTPRINT_INVALID", "Generated background lacks its propagated footprint support.")
+        description = json.dumps({
+            "ob_footprint": {key: footprint_binding[key] for key in ("identity", "artifact", "mode")},
+            "validity_required": True,
+            "validity_sha256": hashlib.sha256(Path(validity).read_bytes()).hexdigest(),
+        })
+    tifffile.imwrite(path, details["image"], **({"description": description} if description else {}))
+
 
 def compute_background_image(
     image_dir,
@@ -3746,6 +3832,12 @@ def compute_background_image(
         details={key:np.any([state.get(key,np.zeros(background.shape,bool)) for state in input_states],axis=0)
                  for key in {name for state in input_states for name in state if name.startswith(('reason_','imputed_'))}}
         reasons={key.removeprefix('reason_'):value for key,value in details.items() if key.startswith('reason_')}
+        if any("ob_target" in state for state in input_states):
+            from ..reducers import aggregate_frames
+
+            _, aggregate_state = aggregate_frames(images, input_states, method="median")
+            details.update(state_details(aggregate_state))
+            reasons.update({key.removeprefix("reason_"): value for key, value in details.items() if key.startswith("reason_")})
         reasons['BACKGROUND_UNSUPPORTED']=~valid & ~np.all(np.stack(input_masked),axis=0)
         result = {"image": background.astype(compute_dtype), "valid_mask": valid,
                   "imputed_mask": np.any(np.stack(input_imputed),axis=0) & valid,
@@ -3896,6 +3988,13 @@ def background_subtract_and_save(
                     details[key]=details.get(key,np.zeros(image.shape,bool)) | value
                 elif key not in details:
                     details[key]=value
+        from ..ob_support import combine_ob_footprint, subtract_ob_first_measured
+
+        footprint_states = combine_ob_footprint(source_states, background_states, valid=valid)
+        if footprint_states:
+            footprint_states.update(subtract_ob_first_measured(img, source_states, background_image,
+                background_states, footprint_states, clip_negatives=clip_negatives))
+            details.update(footprint_states)
         reasons.update({key.removeprefix('reason_'):value for key,value in details.items() if key.startswith('reason_')})
     disruption_metadata = {}
     if scientific_policy == "v3" and np.any(source_states.get("reason_BEAM_DISRUPTION", False)):
@@ -3927,14 +4026,23 @@ def background_subtract_and_save(
                   "pixel_state_details":details,
                   "invalid_reasons": {**reasons,"BACKGROUND_OR_SOURCE_INVALID": ~valid & ~masked}}
         result["validity_path"] = _save_pixel_validity(dst_path, result)
-    if disruption_metadata:
-        disruption_metadata["validity_sha256"] = hashlib.sha256(Path(result["validity_path"]).read_bytes()).hexdigest()
+    output_description = dict(disruption_metadata)
+    if scientific_policy == "v3" and not output_description:
+        basis = dose_contract.image_basis(src_path)
+        if basis:
+            output_description = {"normalization_basis": basis}
+        if "ob_target" in details:
+            with tifffile.TiffFile(src_path) as handle:
+                source_metadata = json.loads(handle.pages[0].description or "{}")
+            output_description.update(ob_footprint=source_metadata.get("ob_footprint"),
+                validity_required=True)
+    if output_description.get("validity_required"):
+        output_description["validity_sha256"] = hashlib.sha256(Path(result["validity_path"]).read_bytes()).hexdigest()
     tifffile.imwrite(
         dst_path,
         (np.zeros(bgsub.shape, dtype=output_dtype) if disruption_metadata else bgsub.astype(output_dtype)),
         extratags=extratags,
-        **({"description":json.dumps(disruption_metadata)} if disruption_metadata else {"description":json.dumps({"normalization_basis":dose_contract.image_basis(src_path)})}
-            if scientific_policy=="v3" and (disruption_metadata or dose_contract.image_basis(src_path)) else {}),
+        **({"description": json.dumps(output_description)} if output_description else {}),
     )
     if scientific_policy == "v3":
         return result if return_details else None
@@ -3981,6 +4089,9 @@ def background_subtract_directory(
     """
 
     if scientific_policy != "v3":
+        with tifffile.TiffFile(background_path) as handle:
+            if '"ob_footprint"' in (handle.pages[0].description or ""):
+                raise ContractError("OB_FOOTPRINT_POLICY_REQUIRED", "This background requires v3 footprint support.")
         dose_contract.reject_new_input(background_path)
     os.makedirs(output_dir, exist_ok=True)
     if clip_negatives is None:

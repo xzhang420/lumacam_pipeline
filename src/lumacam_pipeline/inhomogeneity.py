@@ -2,7 +2,7 @@
 import numpy as np
 import pandas as pd
 
-from .measurements import region_mask,declared_pixel_mask
+from .measurements import region_mask, declared_pixel_mask, ob_measurement_policy
 from .reducers import pixel_support
 from .section import PipelineSection, SectionOutcome, SectionState
 
@@ -19,6 +19,7 @@ def measure_pattern(images, times, measurement, options=None, *, unit='', pixel_
     centroid uses positive weights; this does not change the input image.
     """
     options = validate_pattern_options(options)
+    ob_policy = ob_measurement_policy(measurement)
     include_imputed = options.get('include_imputed', measurement.get('include_imputed', True))
     if not isinstance(include_imputed, bool):
         raise ValueError('include_imputed must be a boolean.')
@@ -63,7 +64,8 @@ def measure_pattern(images, times, measurement, options=None, *, unit='', pixel_
         if array.shape != mask.shape:
             raise ValueError('All images must have the same shape.')
         eligible_pixels, imputed, masked_out, invalid = pixel_support(array,
-            None if pixel_states is None else pixel_states[index], include_imputed=include_imputed)
+            None if pixel_states is None else pixel_states[index], include_imputed=include_imputed,
+            include_ob_extrapolated=ob_policy == 'include_exploratory')
         masked_out=masked_out|declared_masked
         eligible_pixels=eligible_pixels&~declared_masked
         valid = mask & eligible_pixels
@@ -143,9 +145,11 @@ def spatial_diagnostics(images, measurement, indices, bins=12, *, pixel_states=N
     radius = np.hypot(xx-float(roi['x0']), yy-float(roi['y0'])) / float(roi['r0'])
     edges = np.linspace(0, 1, int(bins)+1)
     radial, sensitivity = [], []
+    ob_policy = ob_measurement_policy(measurement)
     for index in indices:
         array = np.asarray(images[index], dtype=float)
-        eligible, _, _, _ = pixel_support(array, None if pixel_states is None else pixel_states[index], include_imputed=include_imputed)
+        eligible, _, _, _ = pixel_support(array, None if pixel_states is None else pixel_states[index],
+            include_imputed=include_imputed, include_ob_extrapolated=ob_policy == 'include_exploratory')
         eligible &= declared_pixel_mask(array.shape,measurement)
         nominal=region_mask(array.shape,measurement)
         if zero_policy=='legacy_zero_invalid' and (nominal&eligible).any() and np.all(array[nominal&eligible]==0):eligible[:]=False

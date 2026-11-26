@@ -87,15 +87,15 @@ class PublicationInputRepairTests(unittest.TestCase):
                 args = arguments(config)
                 path = prep.prepared_background_path if role == 'background' else prep.prepared_reference_path
                 admitted = batch._dose_execution_basis(config)
-                original = batch.save_config
+                from lumacam_pipeline import handover
+                original = handover.publish_processed_dataset
                 injections = []
-                def late_change(destination, *a, **kw):
-                    result = original(destination, *a, **kw)
-                    if Path(destination).name == 'config_used.ini':
-                        injections.append(str(destination))
-                        (replace_bg if role == 'background' else replace_reference)(path)
-                    return result
-                with patch.object(batch, 'save_config', side_effect=late_change):
+                def late_change(session):
+                    manifest = original(session)
+                    injections.append(str(manifest))
+                    (replace_bg if role == 'background' else replace_reference)(path)
+                    return manifest
+                with patch.object(handover, 'publish_processed_dataset', side_effect=late_change):
                     first = run_batch(proposal, [sample], **args)
                 root = first.results[0].results_dir
                 self.assertEqual(len(injections), 1)

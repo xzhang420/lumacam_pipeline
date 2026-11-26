@@ -1,6 +1,10 @@
 """No-copy arithmetic with full provenance: deterministic synthetic regressions."""
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+import gzip
+import json
+from pathlib import Path
+import tempfile
 import unittest
 
 import numpy as np
@@ -34,6 +38,27 @@ def window(a,b):
 
 
 class ProvenancePerformanceTests(unittest.TestCase):
+    def test_compact_beam_log_deduplicates_without_losing_frame_evidence(self):
+        from lumacam_pipeline.legacy_backend.operando_data import (
+            load_obint_beam_log, save_obint_beam_log,
+        )
+
+        time = pd.Timestamp('2026-01-01T00:00:00.000000007Z')
+        common = {'data_identity': 'source-1', 'timestamp_parsing': [{'text': 't'}]}
+        rows = [
+            {'time': time, 'total_beam_integral': None,
+             'beam_provenance': {**common, 'gap_audit': {'action': 'beam_disruption'}}},
+            {'time': time + pd.Timedelta(1, 'ns'), 'total_beam_integral': 9,
+             'beam_provenance': {**common, 'gap_audit': {'action': 'held'},
+                                 'supporting_intervals': [{'seconds': 2}]}},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'beam.json.gz'
+            save_obint_beam_log(rows, path)
+            with gzip.open(path, 'rt', encoding='utf-8') as stream:
+                self.assertEqual(json.load(stream)['shared_beam_provenance'], [common])
+            self.assertEqual(load_obint_beam_log(path), rows)
+
     def test_marked_and_raw_math_do_not_deepcopy_provenance(self):
         for policy in ('strict','legacy_hold','bounded_hold'):
             with self.subTest(policy=policy):

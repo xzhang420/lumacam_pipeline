@@ -20,6 +20,8 @@ import json
 import sys
 import warnings
 from dataclasses import dataclass
+from ..beam_log import BEAM_LOG_FILENAME, SCALAR_BEAM_LOG_FILENAME, export_beam_log_scalars, write_processing_beam_log
+from ..beam_log_reference import published_beam_log_digest
 from ..proposal_paths import analysis_root_for_proposal, proposal_root_for_layout
 
 from pathlib import Path
@@ -621,6 +623,9 @@ def run_exsitu_pipeline(
     organized_output=True,
     output_paths=None,
     write_average=True,
+    *,
+    compact_beam_log=True,
+    ob_footprint_recipe=None,
 ):
     """Run the quick ex-situ image pipeline.
 
@@ -654,6 +659,9 @@ def run_exsitu_pipeline(
         Number of corrected images used to compute the median background.
     clip_negatives : bool, optional
         Clip negative values to zero during background subtraction.
+    compact_beam_log : bool, optional
+        Pass ``False`` to also export a per-image scalar CSV when a detailed
+        beam log is produced. The detailed log always uses gzip JSON.
 
     Returns
     -------
@@ -661,6 +669,13 @@ def run_exsitu_pipeline(
         Paths and counts for the created outputs.
     """
 
+    from ..ob_footprint_io import has_footprint
+
+    if ob_footprint_recipe or (ob_path and has_footprint(ob_path)):
+        from ..time_contract import ContractError
+
+        raise ContractError("OB_FOOTPRINT_POLICY_REQUIRED",
+                            "Use the shared v3 ex-situ processing entry point for footprint correction.")
     data_path = Path(data_dir).expanduser().resolve()
     beamhistory_path = _clean_optional_path(beamhistory_path)
     ob_path = _clean_optional_path(ob_path)
@@ -671,9 +686,9 @@ def run_exsitu_pipeline(
         results_path = _default_results_path(data_path)
     else:
         results_path = Path(results_dir).expanduser().resolve()
+    processing_root = results_path / "processing" if organized_output else results_path
     if organized_output:
         image_root = results_path / "images"
-        processing_root = results_path / "processing"
         uncorrected_dir = image_root / "uncorrected"
         corrected_dir = image_root / "obint_corrected"
         final_dir = image_root / "final"
@@ -701,10 +716,6 @@ def run_exsitu_pipeline(
     if verbose:
         print(f"Found {len(records)} sample TIFF image(s).")
 
-    copied_paths = _copy_uncorrected(records, uncorrected_dir)
-    if verbose:
-        print(f"Copied uncorrected TIFFs to: {uncorrected_dir}")
-
     factors, beam_log, reference_integral, acquisition_times = _compute_intensity_factors(
         records,
         beamhistory_path=beamhistory_path,
@@ -712,7 +723,12 @@ def run_exsitu_pipeline(
         n_tpx_per_image=n_tpx_per_image,
         reference_beam_integral_per_minute=reference_beam_integral_per_minute,
     )
+    metadata_path = processing_root / "processing_metadata.json"
+    log_path = processing_root / BEAM_LOG_FILENAME if beam_log else None
+    expected_beam_log = published_beam_log_digest(results_path, log_path, metadata_path=metadata_path)
+    copied_paths = _copy_uncorrected(records, uncorrected_dir)
     if verbose:
+        print(f"Copied uncorrected TIFFs to: {uncorrected_dir}")
         if beamhistory_path is None:
             print("No beam-history path supplied; skipped intensity correction.")
         elif reference_integral is None:
@@ -877,15 +893,32 @@ def run_exsitu_pipeline(
         if verbose:
             print(f"Wrote average image: {average_path}")
 
-    beam_log_path = None
+    beam_log_record = {"beam_log_path": None, "beam_log_count": 0}
     if beam_log:
-        beam_log_path = (
-            results_path / "processing" / "obint_beam_log.csv"
-            if organized_output
-            else results_path / "obint_beam_log.csv"
-        )
-        beam_log_path.parent.mkdir(parents=True, exist_ok=True)
-        operando_data.save_obint_beam_log(beam_log, str(beam_log_path))
+        beam_log_record = write_processing_beam_log(beam_log, metadata_path, expected_sha256=expected_beam_log)
+    intensity_corrected = beamhistory_path is not None and reference_integral is not None
+    operando_data.write_stage_metadata(
+        metadata_path,
+        stage_name="obint_correction",
+        parameters={
+            "exp_dir": str(data_path),
+            "beamhistory_path": beamhistory_path,
+            "output_dir": str(corrected_dir),
+            "uncorrected_dir": str(uncorrected_dir),
+            "reference_dir": ob_path,
+        },
+        extra={
+            **beam_log_record,
+            "intensity_correction_applied": intensity_corrected,
+            "reference_beam_integral_per_minute": reference_integral,
+            "reference_correction_applied": processed_ob is not None,
+            "reference_image_count": ob_image_count,
+        },
+    )
+    beam_log_scalar_path = None
+    if beam_log and compact_beam_log is False:
+        beam_log_scalar_path = processing_root / SCALAR_BEAM_LOG_FILENAME
+        export_beam_log_scalars(beam_log, beam_log_scalar_path)
 
     return {
         "results_dir": str(results_path),
@@ -897,13 +930,17 @@ def run_exsitu_pipeline(
         "background_input_dir": str(background_input_dir) if bg_path is not None else None,
         "average_path": str(average_path) if average_path is not None else None,
         "average_paths": keyword_average_paths,
-        "beam_log_path": str(beam_log_path) if beam_log_path else None,
+        "beam_log_path": str(log_path) if log_path else None,
+        "beam_log_sha256": beam_log_record.get("beam_log_sha256"),
+        "beam_log_count": beam_log_record["beam_log_count"],
+        "beam_log_scalar_path": str(beam_log_scalar_path) if beam_log_scalar_path else None,
+        "metadata_path": str(metadata_path),
         "image_count": len(records),
         "uncorrected_count": len(copied_paths),
         "obint_corrected_count": len(corrected_paths),
         "final_count": len(average_input_paths) if apply_background else 0,
         "ob_image_count": ob_image_count,
-        "intensity_corrected": beamhistory_path is not None and reference_integral is not None,
+        "intensity_corrected": intensity_corrected,
         "ob_corrected": processed_ob is not None,
         "background_corrected": apply_background,
         "background_source_count": background_source_count,

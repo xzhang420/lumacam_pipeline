@@ -19,6 +19,48 @@ def _positive(value):
     return isinstance(value,(int,float)) and not isinstance(value,bool) and 0 < value < float('inf')
 
 
+def selected_processing_products(config, *, dataset=None, products=None):
+    """Return the current ordered per-run selection shared by review and admission."""
+    project = config.get('project', {})
+    if dataset is None or project.get('data_path'):
+        from .inspection import discover_for_config
+        dataset = discover_for_config(config)
+        products = None
+    if products is None:
+        kinds = project.get('product_kinds', 'final')
+        if isinstance(kinds, str):
+            kinds = [part.strip() for part in kinds.replace(';', ',').split(',') if part.strip()]
+        products = dataset.image_products(variant=project.get('variant') or None, kinds=kinds, include_aggregates=False)
+    from .products import is_all_runs_sum
+    return dataset, [product for product in products if not product.aggregate and not is_all_runs_sum(product.path)]
+
+
+def validate_camera_hot_pixel_scope(config, *, dataset=None, products=None, experiment=None):
+    """Verify approval against original selected counts without creating outputs."""
+    options = config.get('images', {})
+    path, digest = options.get('camera_hot_pixel_mask_path'), options.get('camera_hot_pixel_mask_sha256')
+    if not path and not digest:
+        return None
+    from .time_contract import ContractError
+    if not path or not digest:
+        raise ContractError('CAMERA_MASK_APPROVAL_REQUIRED', 'Set both the approved camera mask path and SHA-256.')
+    workflow = config.get('workflow', {})
+    if workflow.get('role') != 'processing' or workflow.get('scientific_policy') != 'v3':
+        raise ContractError('CAMERA_MASK_STAGE_INVALID', 'Camera masking requires native-grid v3 processing.')
+    project = config.get('project', {})
+    if not str(project.get('analysis_name') or '').strip():
+        raise ContractError('CAMERA_MASK_ALTERNATIVE_REQUIRED', 'Choose a named processing alternative for the approved camera mask.')
+    dataset, products = selected_processing_products(config, dataset=dataset, products=products)
+    paths = [product.path for product in products]
+    from .camera_hot_pixels import load_camera_mask
+    try:
+        return load_camera_mask(path, digest, paths=paths,
+            experiment=getattr(dataset, 'experiment', None) or experiment or project.get('experiment'),
+            variant=project.get('variant', ''))
+    except (ValueError, OSError) as exc:
+        raise ContractError('CAMERA_MASK_APPROVAL_INVALID', str(exc)) from exc
+
+
 def validate_action_settings(config, actions, role=None):
     """The lightweight shared validator used by batch/session/API dispatch."""
     actions = tuple(actions or ())
@@ -41,8 +83,12 @@ def validate_action_settings(config, actions, role=None):
         beam_enabled = corrections.get('beam_enabled')
         reference_enabled = bool(reference) if reference_enabled is None else reference_enabled
         beam_enabled = bool(beam) if beam_enabled is None else beam_enabled
-        if reference_enabled and corrections.get('quantity_kind')=='calibrated_thickness' and not _positive(corrections.get('reference_thickness_um')):
-            issues.append(issue('REFERENCE_CALIBRATION_REQUIRED','Calibrated-thickness output requires an explicit positive reference thickness in µm.',setting='corrections.reference_thickness_um'))
+        from .prepared_inputs import output_quantity
+        from .time_contract import ContractError
+        try:
+            output_quantity(config, bool(reference_enabled), bool(beam_enabled))
+        except ContractError as exc:
+            issues.append(issue(exc.code, str(exc), setting='corrections.quantity_kind'))
         if reference_enabled and not reference:
             issues.append(issue('REFERENCE_REQUIRED','Enabled reference correction has no reference input.',setting='corrections.prepared_reference_path',question='Which prepared reference or source reference should be used?'))
         if beam_enabled and not beam:
@@ -68,7 +114,7 @@ def validate_action_settings(config, actions, role=None):
             except ValueError as exc: issues.append(issue('BACKGROUND_SELECTION_REQUIRED',str(exc),setting='background.n_images',question='How many original first acquisition records define the baseline?'))
         if mode == 'shared' and not background.get('background_path'):
             issues.append(issue('BACKGROUND_REQUIRED','Enabled shared background needs an existing input.',setting='background.background_path',question='Which background was prepared in the same normalization basis?'))
-    if ('images' in actions and config.get('images',{}).get('merge_method') == 'sum'
+    if (not issues and 'images' in actions and config.get('images',{}).get('merge_method') == 'sum'
             and int(config.get('images',{}).get('frames_per_merge',1)) > 1):
         kind = config.get('images',{}).get('quantity_kind','unknown')
         if 'corrections' in actions and corrections.get('enabled',True):
@@ -107,6 +153,11 @@ def validate_processing_session(session, action):
         values.setdefault('images',{})['quantity_kind'] = quantity['kind']
     issues = validate_action_settings(values,[action],'processing')
     if issues: return issues
+    try:
+        validate_camera_hot_pixel_scope(values, dataset=session.artifacts.get('dataset'),
+            products=session.artifacts.get('source_products'), experiment=session.artifacts.get('experiment'))
+    except (ValueError, OSError, KeyError, RuntimeError, TypeError) as exc:
+        return [_exception(exc, action=action)]
     if action in {'images','average'}:
         from .reducers import validate_reducer
         options = values.get(action,{})
@@ -217,6 +268,21 @@ def preflight_processing(preset='operando_nci', config=None, sections=None, expe
         if values.get('background',{}).get('enabled',False): sections.append('background')
         sections += ['images','average']
     report = _report('processing',sections,values,origins)
+    supplied_workflow=(config or {}).get('workflow',{})
+    if values.get('images',{}).get('camera_hot_pixel_mask_path') and (
+            supplied_workflow.get('scientific_policy','v3')!='v3'
+            or supplied_workflow.get('role','processing')!='processing'):
+        report['issues'].append(issue('CAMERA_MASK_STAGE_INVALID','Camera masking requires native-grid v3 processing; an explicit legacy or visualization role cannot be upgraded for this operation.'))
+    footprint = values.get('corrections', {}).get('ob_footprint_recipe')
+    if footprint and {'corrections', 'background'}.intersection(sections):
+        if (preset not in {'operando_nci', 'exsitu'} or
+                supplied_workflow.get('scientific_policy', 'v3') != 'v3' or
+                supplied_workflow.get('role', 'processing') != 'processing' or
+                values['corrections'].get('reference_enabled') is False or
+                not values['corrections'].get('enabled', True)):
+            report['issues'].append(issue('OB_FOOTPRINT_STAGE_INVALID',
+                'Partial OB coverage requires reference-enabled v3 NCI processing.',
+                setting='corrections.ob_footprint_recipe'))
     report['issues'].extend(validate_action_settings(values,sections,'processing'))
     if getattr(config,'migration_required',False):
         report['issues'].append(issue('MIGRATION_REQUIRED','Review migration_preview and explicitly migrate the legacy configuration before revised processing.'))
@@ -230,11 +296,19 @@ def preflight_processing(preset='operando_nci', config=None, sections=None, expe
         from .batch import normalize_batch_sections
         sections = list(normalize_batch_sections(sections))
         report['actions'] = sections
+        from .config import ConfigValues, footprint_batch_overrides
+        from .batch import _batch_row_config
+        try:
+            overrides = footprint_batch_overrides(values, experiments)
+        except (OSError, ValueError, KeyError) as exc:
+            report['issues'].append(_exception(exc))
+            return _finish(report)
         rows = []
-        for experiment in experiments:
-            from .config import ConfigValues
+        for experiment in (overrides or experiments):
             row_values = ConfigValues(deepcopy(values),origins=origins)
             row_values.setdefault('project',{})['experiment'] = experiment
+            if overrides:
+                row_values = _batch_row_config(row_values, experiment, overrides, values['project']['data_path'], sections)
             row = preflight_processing(preset,row_values,sections)
             rows.append({'experiment':experiment,**row})
         report['experiments'] = rows
@@ -243,17 +317,26 @@ def preflight_processing(preset='operando_nci', config=None, sections=None, expe
             report['issues'].extend({**entry,'experiment':row['experiment']} for entry in row['issues'])
         return _finish(report)
     try:
-        from .inspection import discover_for_config
         from .result_layout import result_directory
         from .proposal_paths import analysis_root_for_proposal, reduced_root_for_proposal
-        dataset = discover_for_config(values)
+        dataset, products = selected_processing_products(values)
         project = values.get('project',{})
-        kinds = project.get('product_kinds','final')
-        if isinstance(kinds,str): kinds = [part.strip() for part in kinds.split(',') if part.strip()]
-        products = dataset.image_products(variant=project.get('variant') or None,kinds=kinds,include_aggregates=False)
         if not products: raise ValueError('No per-frame images match the selected experiment/variant/products.')
         report['experiment'] = dataset.experiment
         report['selected_sources'] = [str(product.path) for product in products]
+        camera = validate_camera_hot_pixel_scope(values, dataset=dataset, products=products)
+        if camera is not None:
+            report['camera_hot_pixel_mask'] = camera[1]
+            report['inputs'].append({'path':str(values['images']['camera_hot_pixel_mask_path']),
+                'role':'approved_camera_hot_pixel_mask','planned_read':True,
+                'sha256':values['images']['camera_hot_pixel_mask_sha256']})
+        if footprint and {'corrections', 'background'}.intersection(sections):
+            from .ob_footprint_io import recipe_inputs
+            from .paths import resolve_local_path
+            footprint_path = resolve_local_path(footprint, project['data_path'], field='OB coverage recipe')
+            recipe, inputs = recipe_inputs(footprint_path)
+            report['ob_footprint'] = {'recipe': str(footprint_path), 'mode': recipe.mode,
+                                      'grid_shape': list(recipe.grid_shape), 'dependencies': inputs}
         available = set()
         definitions = action_catalog()
         for action in sections:
@@ -455,7 +538,7 @@ def validate_visualization_session(session, actions, *, report=None):
 
 
 def preflight_visualization(source=None, *, preset='exsitu', config=None, sections=None,
-                            profile='overview', output_root=None, cube=False):
+                            profile='overview', output_root=None, cube=False, expected_manifest=None):
     """Open inputs in memory and simulate prerequisites without running actions."""
     values,origins = v3_defaults(preset,config)
     sections = list(sections or ['selection','image_plot'])
@@ -471,6 +554,9 @@ def preflight_visualization(source=None, *, preset='exsitu', config=None, sectio
         if not source: raise ValueError('An input image dataset is required.')
         session = open_visualization(source,preset=preset,config=config,profile=profile,output_root=output_root,cube=cube)
         dataset = session.artifacts.require('source_dataset')
+        if expected_manifest is not None:
+            from .handover import require_complete_manifest
+            require_complete_manifest(dataset, expected_manifest)
         report['inputs'] += [{'path':str(path),'role':'processed image','planned_read':True} for path in dataset['paths']]
         report['selected_sources'] = [str(path) for path in dataset['paths']]
         target = session.artifacts.require('results_dir')

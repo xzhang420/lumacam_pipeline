@@ -28,12 +28,16 @@ from .background import (
     effective_background_settings,
     shared_background_path,
 )
+from .beam_log_reference import (
+    PROVENANCE_KEY, authoritative_beam_log_record, session_beam_log_record, verify_beam_log_record,
+)
 from .config import save_config
 from .layout import discover_dataset, find_layout_root, list_experiments, resolve_experiment_name
 from .presets import create_session
+from . import ob_footprint_io as footprint
 from .prepared_inputs import (uses_prepared_ob, validate_prepared_ob, prepared_ob_integral,
     is_v3, correction_contract_options, prepared_normalization, write_prepared_normalization,
-    _source_records, validate_processing_correction_inputs)
+    _source_records, validate_processing_correction_inputs, input_content_records)
 from .prepared_inputs import reference_preparation_identity,first_background_sources
 from . import dose_normalization as dose_contract
 from .prepared_inputs import validate_prepared_beam_basis,reference_clipping_contract,effective_prepared_reference_identity
@@ -143,6 +147,16 @@ class BatchRunSummary:
     report_error: str = ""
 
     @property
+    def inventory_complete(self):
+        return bool(self.results) and all(row.status in {"completed", "skipped"} for row in self.results)
+
+    @property
+    def exit_code(self):
+        if self.report_error or self.failed_count:
+            return 1
+        return 0 if self.inventory_complete else 3
+
+    @property
     def failed_count(self):
         return sum(result.status == "failed" for result in self.results)
 
@@ -199,16 +213,19 @@ def _file_sha256(path):
 
 
 def _dose_execution_basis(config):
-    if not dose_contract.active(config):
+    settings = config.get('corrections', {})
+    footprint_recipe = settings.get('ob_footprint_recipe')
+    if not dose_contract.active(config) and not footprint_recipe:
         return None
-    settings=config.get('corrections',{})
     payload={'contract':dose_contract.DOSE_CONTRACT,'target':settings.get('reference_beam_integral_per_minute')}
+    if footprint_recipe:
+        _, payload['ob_footprint_recipe'] = footprint.recipe_inputs(footprint_recipe)
     for role,value in (('reference',settings.get('prepared_reference_path')),
                        ('background',shared_background_path(config.get('background',{})) if config.get('background',{}).get('enabled') else None)):
         if value:
             path=Path(value)
             payload[role]={suffix:_file_sha256(str(path)+suffix) if Path(str(path)+suffix).is_file() else None
-                           for suffix in ('','.validity.npz','.normalization.json')}
+                           for suffix in ('','.validity.npz','.normalization.json',*(footprint.FOOTPRINT_SUFFIXES if footprint_recipe and role=='reference' else ())) }
     return payload
 
 
@@ -230,9 +247,18 @@ def _consumed_prepared_inputs_match(root, config, inventory, *, sections=None):
     if (sections is None or 'background' in sections) and config.get('background',{}).get('enabled'):
         selected.append(shared_background_path(config.get('background',{})))
     expected={}
+    if settings.get("ob_footprint_recipe") and (sections is None or 'corrections' in sections):
+        try:
+            _, records = footprint.recipe_inputs(settings["ob_footprint_recipe"])
+            local_reference = root / "processing/effective_reference.tiff"
+            footprint.read_artifact(local_reference)
+            records.extend(footprint.artifact_records(local_reference))
+        except (OSError, ValueError):
+            return False
+        expected.update({row['path']: row['sha256'] for row in records})
     for value in selected:
         if value:
-            for suffix in ('','.validity.npz','.normalization.json'):
+            for suffix in ('','.validity.npz','.normalization.json',*footprint.FOOTPRINT_SUFFIXES):
                 path=Path(str(value)+suffix).expanduser().resolve()
                 if path.is_file():expected[str(path)]=_file_sha256(path)
     if not expected:
@@ -364,6 +390,12 @@ def _experiment_override(config, experiment, overrides):
 def _batch_row_config(config, experiment, overrides, data_path, sections):
     """Construct the identical actual row config for gates, planning and run."""
     values=_experiment_override(config,experiment,overrides)
+    base = config.get("corrections", {})
+    override = (overrides or {}).get(experiment, {}).get("corrections", {})
+    if ("ob_footprint_recipe" in override and override["ob_footprint_recipe"] != base.get("ob_footprint_recipe")
+            and base.get("reference_dir") and "prepared_reference_path" not in override):
+        values["corrections"]["reference_input_mode"] = "raw"
+        values["corrections"].pop("prepared_reference_path", None)
     values.setdefault('project',{}).update(data_path=str(Path(data_path).expanduser()),
         experiment=experiment,result_root='')
     for section in sections:
@@ -507,6 +539,10 @@ def validate_batch(
             requested.append(resolved)
     if not requested:
         raise ValueError("Select at least one experiment for batch processing.")
+    if experiment_overrides is None:
+        from .config import footprint_batch_overrides
+
+        experiment_overrides = footprint_batch_overrides(base_config, requested)
 
     common_errors = _common_validation_errors(
         base_config,
@@ -571,6 +607,8 @@ def validate_batch(
             )
             if not products:
                 raise ValueError(f"No matching per-run TIFF products for variant {row_variant!r}.")
+            from .preflight import validate_camera_hot_pixel_scope
+            camera = validate_camera_hot_pixel_scope(row_config, dataset=dataset, products=products)
             if row_config.get("workflow", {}).get("role") == "processing":
                 if len({product.variant for product in products}) > 1:
                     raise ValueError("Select one image variant before processing.")
@@ -587,7 +625,9 @@ def validate_batch(
                                        'dst_folds':timing['acquisition_folds']} if is_v3(row_config) else {}))]
                     if missing:
                         raise ValueError(f"Beam correction requires timing metadata; missing: {missing}")
-            first = products[0].path
+            # V3 preflight decoded the selected inventory and applied its partial
+            # policy. An excluded first acquisition cannot establish the shape.
+            first = readiness['successful_sources'][0] if is_v3(row_config) else products[0].path
             with tifffile.TiffFile(first) as tif:
                 shape = tif.pages[0].shape
             if len(shape) != 2:
@@ -613,6 +653,18 @@ def validate_batch(
                 signature=_digest({'contract':dose_contract.DOSE_CONTRACT,
                     'grouping':row_config.get('corrections',{}).get('n_tpx_per_image',30),
                     'inputs':sorted((relative_input(path),_file_sha256(path)) for path in paths)})
+            if row_config.get("corrections", {}).get("ob_footprint_recipe") and "corrections" in normalized_sections:
+                correction_inputs = validate_processing_correction_inputs(row_config, dataset, products)
+                background_settings = row_config.get("background", {})
+                shared_bg = shared_background_path(background_settings) if background_settings.get("enabled") else None
+                signature = _digest({"samples": signature, "reference": correction_inputs["reference_identity"],
+                    "sample_content": input_content_records([("raw_sample", product.path) for product in products]),
+                    "background_content": input_content_records([("prepared_background", shared_bg)])})
+            if camera is not None:
+                signature = _digest({'input_signature':signature,
+                    'camera_hot_pixel_mask_sha256':row_config['images']['camera_hot_pixel_mask_sha256'],
+                    'original_sources':camera[1].get('source_content_records', []),
+                    'approved_evidence':camera[1]})
             rows.append(
                 BatchValidationRow(
                     experiment=dataset.experiment,
@@ -831,10 +883,17 @@ def _prepare_shared_reference(proposal_root, config, log_path):
     if not is_v3(config):
         prepare_reference_timing(config)
     corrections = config.setdefault("corrections", {})
+    footprint_recipe = corrections.get("ob_footprint_recipe")
+    if footprint_recipe and not is_v3(config):
+        raise ContractError("OB_FOOTPRINT_POLICY_REQUIRED", "Footprint correction requires scientific policy v3.")
     if uses_prepared_ob(corrections):
         value = str(corrections.get("prepared_reference_path", "") or "").strip()
         if is_v3(config) and value:
             metadata=prepared_normalization(value,role="reference",declaration=corrections.get("prepared_reference_metadata"),beam_enabled=dose_contract.active(config))
+            if bool(footprint_recipe) != bool(metadata.get("ob_footprint")):
+                raise ContractError("PREPARED_OB_FOOTPRINT_INVALID", "The prepared reference requires a matching active footprint recipe.")
+            if footprint_recipe:
+                footprint.validate_binding(value, metadata["ob_footprint"], config)
             validate_prepared_beam_basis(metadata,beam_enabled=corrections.get("beam_enabled") is not False and bool(corrections.get("beamhistory_path")),
                 normalization_compatibility=corrections.get("normalization_compatibility") or config.get("shared_setup",{}).get("normalization_compatibility"))
         return validate_prepared_ob(value, allow_dose_contract=dose_contract.active(config)) if value else None
@@ -901,12 +960,20 @@ def _prepare_shared_reference(proposal_root, config, log_path):
         settings["dose_normalization"] = dose_contract.basis(settings["reference_beam_integral_per_minute"], source_records)
         settings["count_window_bindings"] = [r.get("count_window_identity") for r in source_records]
         settings["grouping"] = int(corrections.get("n_tpx_per_image",30))
+    footprint_plan = None
+    if footprint_recipe:
+        footprint_plan = footprint.plan_reference(config, reference, beam_path=settings["reference_beamhistory_path"] or None,
+            target_dose=settings["reference_beam_integral_per_minute"], file_filter=variant or None, primary_records=source_records)
+        settings["ob_footprint_identity"] = footprint_plan.identity
     cache_dir = shared_directory(proposal_root, config)
     cache_path = cache_dir / "ob.tiff"
     metadata_path = cache_dir / "ob_preparation.json"
     if _reuse_shared(cache_path, metadata_path, settings):
         if is_v3(config):
             cached=prepared_normalization(cache_path,role="reference")
+            if (bool(footprint_plan) != bool(cached.get("ob_footprint"))
+                    or footprint_plan and cached["ob_footprint"].get("identity") != footprint_plan.identity):
+                raise ContractError("PREPARED_OB_FOOTPRINT_INVALID", "Cached OB footprint differs from the selected preparation.")
             validate_prepared_beam_basis(cached,beam_enabled=dose_contract.active(config),
                 normalization_compatibility=corrections.get("normalization_compatibility"))
             corrections["reference_input_mode"]="prepared"
@@ -917,7 +984,12 @@ def _prepare_shared_reference(proposal_root, config, log_path):
     if is_v3(config):
         from .beam_contract import validate_nominal_exposures
         compatibility=({} if dose_contract.active(config) else validate_nominal_exposures(source_records))
-    if reference.is_file():
+    if footprint_plan:
+        prepared, loaded = footprint.prepare_reference(config, reference,
+            beam_path=settings["reference_beamhistory_path"] or None,
+            target_dose=settings["reference_beam_integral_per_minute"], file_filter=variant or None, plan=footprint_plan)
+        series = loaded["successful_sources"]
+    elif reference.is_file():
         series = [np.asarray(tifffile.imread(reference), dtype=np.float32)]
     else:
         loaded = module.load_reference_image_series(
@@ -937,18 +1009,23 @@ def _prepare_shared_reference(proposal_root, config, log_path):
         series=loaded["images"] if is_v3(config) else loaded
     if not series:
         raise ValueError(f"No reference TIFF images found for variant {variant!r}: {reference}")
-    prepared = module.process_reference_images(
-        series,
-        bin_y=settings["reference_bin_y"],
-        bin_x=settings["reference_bin_x"],
-        compute_dtype=np.float32,
-        **({"scientific_policy":"v3","return_details":True} if is_v3(config) else {}),
-        **({"pixel_states":loaded.get("pixel_states") if reference.is_dir() else [module._reference_pixel_states(reference,series[0])]}
-            if is_v3(config) else {}),
-    )
+    if not footprint_plan:
+        prepared = module.process_reference_images(
+            series,
+            bin_y=settings["reference_bin_y"],
+            bin_x=settings["reference_bin_x"],
+            compute_dtype=np.float32,
+            **({"scientific_policy":"v3","return_details":True} if is_v3(config) else {}),
+            **({"pixel_states":loaded.get("pixel_states") if reference.is_dir() else [module._reference_pixel_states(reference,series[0])]}
+                if is_v3(config) else {}),
+        )
     processed=prepared["image"] if is_v3(config) else prepared
     cache_dir.mkdir(parents=True, exist_ok=True)
-    tifffile.imwrite(cache_path, np.asarray(processed, dtype=np.float32))
+    footprint_binding = None
+    if footprint_plan:
+        footprint_binding = footprint.write_artifact(cache_path, prepared)
+    else:
+        tifffile.imwrite(cache_path, np.asarray(processed, dtype=np.float32))
     if is_v3(config):
         module._save_pixel_validity(cache_path,prepared)
         prepared_dose_evidence = {}
@@ -963,7 +1040,8 @@ def _prepare_shared_reference(proposal_root, config, log_path):
             "source_inventory":{key:loaded[key] for key in ("selected_sources","successful_sources","failed_sources","status")}
                 if reference.is_dir() else {"selected_sources":[str(reference)],"successful_sources":[str(reference)],"failed_sources":[],"status":"complete"},
             "preparation":prepared["preparation"],"scientific_policy":"v3",
-            "reference_identity":reference_preparation_identity(config,source_records),
+            "reference_identity":footprint_plan.identity if footprint_plan else reference_preparation_identity(config,source_records),
+            **({"ob_footprint": footprint_binding} if footprint_binding else {}),
             **prepared_dose_evidence})
         corrections["reference_input_mode"]="prepared"
     metadata_path.write_text(
@@ -1189,6 +1267,9 @@ def prepare_shared_ob_background(
     if is_v3(values):
         background_settings.update({"scientific_policy":"v3","contract_options":correction_contract_options(values),
             "reference_clipping":reference_clipping_contract(corrections),
+            **({"effective_reference_identity": prepared_normalization(prepared_reference, role="reference")["reference_identity"],
+                "reference_footprint_artifacts": input_content_records([("prepared_reference", prepared_reference)])}
+                if corrections.get("ob_footprint_recipe") else {}),
             "zero_policy":values.get("background",{}).get("zero_policy","valid"),
             "source_sha256":{str(p.path):(_file_sha256(p.path) if Path(p.path).is_file() else None)
                 if dose_contract.active(values) else _file_sha256(p.path) for p in background_products}})
@@ -1229,6 +1310,10 @@ def prepare_shared_ob_background(
 
     if not reused_background_cache:
         background_config = deepcopy(values)
+        # A sample's reviewed camera scope never authorizes masking/preparing a
+        # different shared BG experiment. Keep the sample recipe intact.
+        background_config.setdefault('images', {}).pop('camera_hot_pixel_mask_path', None)
+        background_config['images'].pop('camera_hot_pixel_mask_sha256', None)
         background_config.setdefault("background", {})["enabled"] = True
         background_config.setdefault("project", {}).update(
             {
@@ -1279,10 +1364,10 @@ def prepare_shared_ob_background(
                 "zero_policy":values.get("background",{}).get("zero_policy","valid")} if is_v3(values) else {}),
         )
         background_image=background_details["image"] if is_v3(values) else background_details
-        tifffile.imwrite(prepared_background, np.asarray(background_image, dtype=np.float32))
         if is_v3(values):
-            backends.nci_data()._save_pixel_validity(prepared_background,background_details)
             basis=session.artifacts.require("normalization_basis")
+            backends.nci_data().write_background_image(prepared_background, background_details,
+                                                       footprint_binding=basis.get("ob_footprint"))
             write_prepared_normalization(prepared_background,{**basis,"role":"background",
                 "quantity_kind":session.artifacts.require("image_quantity")["kind"],
                 "source_inventory":{key:background_details[key] for key in ("selected_sources","successful_sources","failed_sources","status")},
@@ -1290,6 +1375,7 @@ def prepare_shared_ob_background(
         if is_v3(values):
             background_count=len(background_details['successful_sources'])
         else:
+            tifffile.imwrite(prepared_background, np.asarray(background_image, dtype=np.float32))
             try:
                 calculation_metadata = json.loads(
                     calculation_metadata_path.read_text(encoding="utf-8")
@@ -1368,17 +1454,45 @@ def prepare_shared_ob_background(
     )
 
 
-def _sentinel_matches(path, job_hash, dose_execution_contract=None, *, statuses=('completed',), config=None):
+def _sentinel_matches(path, job_hash, dose_execution_contract=None, *, statuses=('completed',), config=None,
+                      require_current_beam_log=True):
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return False
     return (payload.get("job_hash") == job_hash and payload.get("status") in statuses
-            and (config is None or not dose_contract.active(config)
+            and (config is None or not (dose_contract.active(config) or config.get('corrections', {}).get('ob_footprint_recipe'))
                 or (payload.get('dose_execution_basis') == _dose_execution_basis(config)
                     and _consumed_prepared_inputs_match(path.parent.parent,config,payload.get('source_inventory',{}),
                         sections=payload.get('sections'))))
-            and (dose_execution_contract is None or payload.get("dose_execution_contract") == dose_execution_contract))
+            and (dose_execution_contract is None or payload.get("dose_execution_contract") == dose_execution_contract)
+            and (not require_current_beam_log or _batch_beam_log_current(path.parent.parent, payload)))
+
+
+def _batch_beam_log_current(root, payload):
+    try:
+        record = authoritative_beam_log_record(root)
+        if record is None:
+            return PROVENANCE_KEY not in payload
+        if payload.get(PROVENANCE_KEY) != record:
+            return False
+        verify_beam_log_record(root, record)
+        return True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def _protect_batch_beam_log(root):
+    """Block automatic processing when the authoritative compact log is unavailable."""
+    try:
+        record = authoritative_beam_log_record(root)
+    except json.JSONDecodeError as exc:
+        raise ContractError(
+            'DOSE_OUTPUT_CONFLICT',
+            f'Cannot verify existing beam-log provenance in {root}. Choose a new Analysis name.',
+        ) from exc
+    if record is not None:
+        verify_beam_log_record(root, record)
 
 
 def _regenerable_report_artifact(relative):
@@ -1452,17 +1566,20 @@ def _record_partial_publication(root, inventory):
     path.write_text(json.dumps(receipt,sort_keys=True)+'\n')
 
 
-def _relocated_sentinel_matches(path, config_path, input_signature, sections, preset, config):
+def _relocated_sentinel_matches(path, config_path, input_signature, sections, preset, config, *,
+                                require_current_beam_log=True):
     """A verified move or retired GUI mode can change hashes without changing science."""
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-        if dose_contract.active(config) and (payload.get("dose_execution_contract") != dose_contract.DOSE_CONTRACT
+        if (dose_contract.active(config) or config.get("corrections", {}).get("ob_footprint_recipe")) and (
+                (dose_contract.active(config) and payload.get("dose_execution_contract") != dose_contract.DOSE_CONTRACT)
                 or payload.get('dose_execution_basis') != _dose_execution_basis(config)
                 or not _consumed_prepared_inputs_match(path.parent.parent,config,payload.get('source_inventory',{}),sections=sections)):
             return False
         if (payload.get("status") != "completed"
                 or payload.get("input_signature") != input_signature
-                or tuple(payload.get("sections", ())) != tuple(sections)):
+                or tuple(payload.get("sections", ())) != tuple(sections)
+                or (require_current_beam_log and not _batch_beam_log_current(path.parent.parent, payload))):
             return False
         from .config import load_config
         old_preset, saved = load_config(config_path)
@@ -1539,6 +1656,10 @@ def run_batch(
         ]
         raise ValueError("Batch validation failed: " + " | ".join(details))
 
+    if experiment_overrides is None:
+        from .config import footprint_batch_overrides
+
+        experiment_overrides = footprint_batch_overrides(base_config, [row.experiment for row in report.rows])
     variant = str(base_config["project"].get("variant", "") or "")
     prospective_shared=None
     base_corrections=base_config.get('corrections',{})
@@ -1549,7 +1670,11 @@ def run_batch(
         prospective_shared=deepcopy(base_config)
         prospective_shared['corrections'].update(reference_input_mode='prepared',
             prepared_reference_path='<pending shared reference>')
+    safe_name = _safe_batch_name(batch_name, variant)
+    any_shared_consumer = (prospective_shared is None or not any(
+        "ob_footprint_recipe" in row.get("corrections", {}) for row in (experiment_overrides or {}).values()))
     for row in report.rows:
+        _protect_batch_beam_log(row.result_dir)
         candidate=_batch_row_config(base_config,row.experiment,experiment_overrides,data_path,report.sections)
         if prospective_shared is not None and 'corrections' in report.sections:
             prospective=_batch_row_config(prospective_shared,row.experiment,experiment_overrides,data_path,report.sections)
@@ -1557,6 +1682,7 @@ def run_batch(
             consumes_shared_reference=(corrections.get('reference_enabled') is not False
                 and uses_prepared_ob(corrections)
                 and corrections.get('prepared_reference_path')=='<pending shared reference>')
+            any_shared_consumer |= consumes_shared_reference
             if consumes_shared_reference and dose_contract.active(candidate)!=dose_contract.active(base_config):
                 raise ContractError('DOSE_CONSUMER_INCOMPATIBLE',
                     f'{row.experiment}: the shared reference Preparation and this row use incompatible beam modes. '
@@ -1568,7 +1694,6 @@ def run_batch(
                 f'{row.experiment}: include enabled corrections before consuming corrected images in this processing batch.')
         if dose_contract.active(candidate) and not dose_contract.has_current_receipt(row.result_dir):
             _protect_batch_row(row)
-    safe_name = _safe_batch_name(batch_name, variant)
     batch_dir = _batch_dir(report.proposal_root, safe_name, base_config["project"].get("analysis_name", ""))
     batch_dir.mkdir(parents=True, exist_ok=True)
     recipe_path = batch_dir / "batch_recipe.ini"
@@ -1577,11 +1702,22 @@ def run_batch(
     with log_path.open("a", encoding="utf-8") as handle:
         handle.write(f"{_now()} starting/resuming batch {safe_name}\n")
 
-    if "corrections" in report.sections:
+    if "corrections" in report.sections and any_shared_consumer:
         _prepare_reference_integral(base_config, log_path)
         _prepare_shared_reference(report.proposal_root, base_config, log_path)
     # Toggling the advanced view must not invalidate completed batch jobs.
     hash_config = {key: value for key, value in base_config.items() if key != "gui"}
+    if "corrections" in hash_config and not hash_config["corrections"].get("ob_footprint_recipe"):
+        hash_config["corrections"] = {key: value for key, value in hash_config["corrections"].items()
+                                      if key != "ob_footprint_recipe"}
+    if ("image_measurements" in hash_config
+            and hash_config["image_measurements"].get("ob_support_policy") == "measured"):
+        hash_config["image_measurements"] = {key: value for key, value in hash_config["image_measurements"].items()
+                                             if key != "ob_support_policy"}
+    if "batch" in hash_config and not hash_config["batch"].get("ob_recipe_map"):
+        hash_config["batch"] = {key: value for key, value in hash_config["batch"].items() if key != "ob_recipe_map"}
+        if not hash_config["batch"]:
+            hash_config.pop("batch")
     if "background" in hash_config:
         hash_config["background"] = effective_background_settings(hash_config["background"])
     if "images" in hash_config:
@@ -1609,8 +1745,9 @@ def run_batch(
     admitted_bases={}
     for row in report.rows:
         candidate_config=row_config(row.experiment)
+        if dose_contract.active(candidate_config) or candidate_config.get("corrections", {}).get("ob_footprint_recipe"):
+            admitted_bases[row.experiment] = _dose_execution_basis(candidate_config)
         if dose_contract.active(candidate_config):
-            admitted_bases[row.experiment]=_dose_execution_basis(candidate_config)
             from .handover import MANIFEST
             if ((row.result_dir/MANIFEST).is_file()
                     and not _consumed_prepared_inputs_match(row.result_dir,candidate_config,{},sections=report.sections)):
@@ -1620,10 +1757,11 @@ def run_batch(
             candidate_hash=_digest({'recipe_hash':recipe_hash,'input_signature':row.input_signature,
                 'override_hash':_digest((experiment_overrides or {}).get(row.experiment,{}))})
             saved_jobs=list((row.result_dir/'processing').glob('batch_*.json'))
-            if saved_jobs and not any(_sentinel_matches(saved,candidate_hash,dose_contract.DOSE_CONTRACT,config=candidate_config)
+            if saved_jobs and not any(_sentinel_matches(saved,candidate_hash,dose_contract.DOSE_CONTRACT,
+                        config=candidate_config,require_current_beam_log=False)
                     or _verified_incomplete_sentinel(saved,candidate_hash,candidate_config)
                     or _relocated_sentinel_matches(saved,snapshot_path(row.result_dir),row.input_signature,
-                        report.sections,preset,candidate_config) for saved in saved_jobs):
+                        report.sections,preset,candidate_config,require_current_beam_log=False) for saved in saved_jobs):
                 # A different batch name cannot bypass the completed job's
                 # settings/input identity, even when the contract version agrees.
                 _protect_batch_row(row)
@@ -1643,7 +1781,7 @@ def run_batch(
                 raise ContractError('DOSE_EXECUTION_PREFLIGHT',f'{row.experiment}: {outcome.message}')
             try:
                 _protect_inactive_publication(session)
-                if not dose_contract.active(candidate):
+                if not dose_contract.active(candidate) and not candidate.get('corrections', {}).get('ob_footprint_recipe'):
                     continue
                 from .provenance import check_recipe
                 check_recipe(session,'corrections')
@@ -1659,6 +1797,8 @@ def run_batch(
                     raise ContractError(exc.code,f'{row.experiment} ({row.result_dir}): {message}',**exc.details) from exc
                 raise ValueError(f'{row.experiment} ({row.result_dir}): {exc}') from exc
             session.artifacts.put('expected_dose_execution_id',plan['execution_id'],'execution_preflight')
+            if plan.get("ob_footprint"):
+                session.artifacts.put("expected_footprint_identity", plan["ob_footprint"]["identity"], "execution_preflight")
             planned_sessions[row.experiment]=session
     (batch_dir/'experiment_list.txt').write_text(
         '\n'.join(row.experiment for row in report.rows)+'\n',encoding='utf-8')
@@ -1698,13 +1838,14 @@ def run_batch(
         )
         config_path = snapshot_path(row.result_dir)
         sentinel = row.result_dir / "processing" / f"batch_{safe_name}.json"
-        if dose_contract.active(experiment_config):
-            _verify_admitted_basis(experiment_config,admitted_bases[row.experiment])
+        if dose_contract.active(experiment_config) or experiment_config.get("corrections", {}).get("ob_footprint_recipe"):
+            _verify_admitted_basis(experiment_config, admitted_bases[row.experiment])
         if (dose_contract.active(experiment_config) and sentinel.is_file()
-                and not (_sentinel_matches(sentinel,job_hash,dose_contract.DOSE_CONTRACT,config=experiment_config)
+                and not (_sentinel_matches(sentinel,job_hash,dose_contract.DOSE_CONTRACT,
+                        config=experiment_config,require_current_beam_log=False)
                     or _verified_incomplete_sentinel(sentinel,job_hash,experiment_config)
                     or _relocated_sentinel_matches(sentinel,config_path,row.input_signature,
-                        report.sections,preset,experiment_config))):
+                        report.sections,preset,experiment_config,require_current_beam_log=False))):
             _protect_batch_row(row)
         if (not overwrite and dose_contract.active(experiment_config)
                 and _verified_incomplete_sentinel(sentinel,job_hash,experiment_config)):
@@ -1778,14 +1919,17 @@ def run_batch(
             if not failed_section:
                 if dose_contract.active(experiment_config):
                     _verify_admitted_basis(experiment_config,admitted_bases[row.experiment])
+                beam_log = session_beam_log_record(row.result_dir, session.artifacts.get('correction_result'))
+                if beam_log is None:
+                    beam_log = authoritative_beam_log_record(row.result_dir)
+                    if beam_log is not None:
+                        verify_beam_log_record(row.result_dir, beam_log)
                 from .handover import MANIFEST
-                if not (is_v3(experiment_config) and not dose_contract.active(experiment_config)
-                        and (row.result_dir/MANIFEST).is_file()):
-                    # Successful image/average publication already owns this
-                    # snapshot. An upstream-only inactive rerun must preserve it.
+                if not (is_v3(experiment_config) and (row.result_dir/MANIFEST).is_file()):
+                    # The published manifest owns its snapshot even on upstream-only reruns.
                     save_config(config_path, preset, session.config)
                 inventory=session.artifacts.get("source_inventory",{})
-                if dose_contract.active(experiment_config):
+                if dose_contract.active(experiment_config) or experiment_config.get("corrections", {}).get("ob_footprint_recipe"):
                     # Recheck after snapshot publication too. Persist the admitted
                     # basis, never a freshly relabelled post-computation hash.
                     _verify_admitted_basis(experiment_config,admitted_bases[row.experiment])
@@ -1810,10 +1954,11 @@ def run_batch(
                             "sections": list(report.sections),
                             "completed_at": finished,
                             **({"dose_execution_contract":dose_contract.DOSE_CONTRACT} if dose_contract.active(experiment_config) else {}),
-                            **({"dose_execution_basis":admitted_bases[row.experiment]} if dose_contract.active(experiment_config) else {}),
+                            **({"dose_execution_basis": admitted_bases[row.experiment]} if row.experiment in admitted_bases else {}),
                             **({'dose_execution_id':session.artifacts.get('expected_dose_execution_id')} if dose_contract.active(experiment_config) else {}),
                             **({"source_inventory":inventory} if is_v3(experiment_config) else {}),
                             **({'source_inventory_sha256':dose_contract.execution_id(inventory)} if dose_contract.active(experiment_config) else {}),
+                            **({PROVENANCE_KEY: beam_log} if beam_log is not None else {}),
                         },
                         indent=2,
                         sort_keys=True,

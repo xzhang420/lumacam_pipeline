@@ -266,3 +266,33 @@ def discover_project_config(path, preset, values, *, existing='error'):
         raise FileExistsError(f'CONFIG_EXISTS: {target}; choose resume/load or explicit replace-with-backup.')
     saved = save_config(target,preset,values,backup=target.exists())
     return preset, values, dataset, saved
+
+
+def footprint_batch_overrides(config, experiments):
+    """Resolve an optional experiment → footprint recipe map once per batch plan."""
+    from .batch import discover_batch_experiments
+    from .layout import resolve_experiment_name
+    from .paths import resolve_local_path
+
+    name = config.get('batch', {}).get('ob_recipe_map')
+    if not name:
+        return {}
+    data_path = config['project']['data_path']
+    path = Path(resolve_local_path(name, data_path, field='batch.ob_recipe_map'))
+    with path.open(encoding='utf-8') as stream:
+        raw = json.load(stream)
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError('OB_BATCH_MAP_INVALID: expected a nonempty object mapping experiments to recipe filenames.')
+    available = discover_batch_experiments(data_path, hide_setup=False, config=config)
+    selected = {resolve_experiment_name(key, available) for key in experiments}
+    mapping = {}
+    for key, filename in raw.items():
+        experiment = resolve_experiment_name(key, available)
+        if experiment in mapping or not isinstance(filename, str) or not filename.strip():
+            raise ValueError(f'OB_BATCH_MAP_INVALID: duplicate experiment or missing filename for {key!r}.')
+        mapping[experiment] = {'corrections': {'ob_footprint_recipe':
+            resolve_local_path(filename, path.parent, field='OB batch recipe')}}
+    missing = sorted(selected - mapping.keys())
+    if missing:
+        raise ValueError(f'OB_BATCH_MAP_INCOMPLETE: specify a recipe for {", ".join(missing)}.')
+    return {key: mapping[key] for key in sorted(selected)}

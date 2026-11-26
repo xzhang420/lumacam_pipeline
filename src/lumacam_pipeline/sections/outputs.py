@@ -56,6 +56,25 @@ def _local_image_label(session):
     return f"{name} ({unit or ('µm' if calibrated else 'a.u.')})"
 
 
+def _ob_display(session, label, *, indices=None):
+    """Show measured pixels by default and label any displayed inferred response."""
+    from ..measurements import ob_measurement_policy
+    images = session.artifacts.require("image_stack")
+    states = session.artifacts.get("image_pixel_states")
+    if states is None or not any(isinstance(state, dict) and "ob_target" in state for state in states):
+        return images, label
+    if ob_measurement_policy(session.section_config("image_measurements")) == "include_exploratory":
+        return images, f"{label} · includes inferred OB"
+    if len(states) != len(images):
+        raise ValueError("OB image support must align with the image stack.")
+    display = list(images)
+    for index in range(len(display)) if indices is None else indices:
+        state = states[index]
+        if isinstance(state, dict) and "ob_extrapolated" in state and state["ob_extrapolated"].any():
+            display[index] = np.where(state["ob_extrapolated"], np.nan, display[index])
+    return display, f"{label} · measured OB"
+
+
 class ImagePlotSection(PipelineSection):
     id = "image_plot"
     title = "Image figures"
@@ -64,16 +83,16 @@ class ImagePlotSection(PipelineSection):
     produces = ("image_plot_path",)
 
     def run(self, session, config):
-        images = session.artifacts.require("image_stack")
         indices = session.artifacts.require("selected_image_indices")
         metric_label = session.artifacts.get("image_metric_label", "Image intensity")
+        images, label = _ob_display(session, str(config.get("colorbar_label") or metric_label))
         figure, _ = backends.image_plots().plot_images(
             images,
             indices,
             pixel_size=float(config.get("pixel_size_um", 55)),
             cmap=str(config.get("cmap", "inferno")),
             cbar_mode=str(config.get("colorbar_mode", "shared left")),
-            cbar_label=str(config.get("colorbar_label") or metric_label),
+            cbar_label=label,
             cbar_unit=str(config.get("colorbar_unit", "")),
             cbar_n_ticks=int(config.get("colorbar_ticks", 4)),
             scalebar_length=float(config.get("scalebar_length_um", 5000)),
@@ -98,7 +117,8 @@ class IndividualImagePlotSection(PipelineSection):
         return bool(config.get("enabled", False))
 
     def run(self, session, config):
-        images = list(session.artifacts.require("image_stack"))
+        metric_label = str(session.artifacts.get("image_metric_label", "Image intensity"))
+        images, label = _ob_display(session, str(config.get("colorbar_label") or metric_label))
         source_paths = list(session.artifacts.require("image_paths"))
         image_times = list(session.artifacts.get("image_times", []))
         experiment = str(session.artifacts.require("experiment"))
@@ -127,7 +147,6 @@ class IndividualImagePlotSection(PipelineSection):
         cbar_ranges = None
         if str(config.get("color_scale", "global")).lower() == "global":
             cbar_ranges = [_finite_stack_range(images)]
-        metric_label = str(session.artifacts.get("image_metric_label", "Image intensity"))
         saved = []
         for index in indices:
             source_stem = _safe_stem(source_paths[index], f"image_{index:05d}")
@@ -143,7 +162,7 @@ class IndividualImagePlotSection(PipelineSection):
                 cmap=str(config.get("cmap", "inferno")),
                 cbar_ranges=cbar_ranges,
                 cbar_mode=str(config.get("colorbar_mode", "shared right")),
-                cbar_label=str(config.get("colorbar_label") or metric_label),
+                cbar_label=label,
                 cbar_unit=str(config.get("colorbar_unit", "")),
                 cbar_n_ticks=int(config.get("colorbar_ticks", 4)),
                 scalebar_length=float(config.get("scalebar_length_um", 5000)),
@@ -334,6 +353,7 @@ class NciEventOutputsSection(PipelineSection):
         else:
             metric_label, metric_unit = "Mean image intensity", "a.u."
             cbar_label, cbar_unit = "NCI intensity", "a.u."
+        images, cbar_label = _ob_display(session, cbar_label)
         event_plot_kwargs = {
             "pixel_size": float(config.get("pixel_size_um", 55)),
             "scalebar_length": float(config.get("scalebar_length_um", 5000)),
@@ -351,7 +371,7 @@ class NciEventOutputsSection(PipelineSection):
         save_potential = bool(len(echem_times) and len(echem_potential))
         roi = dict(session.artifacts.get("measurement_roi", {}) or {})
         if not {"x0", "y0", "r0"}.issubset(roi):
-            shape = np.asarray(session.artifacts.require("image_stack")[0]).shape
+            shape = np.asarray(images[0]).shape
             roi = {"x0": shape[1] // 2, "y0": shape[0] // 2, "r0": min(shape) // 2}
         result = backends.nci_plots().save_selected_event_outputs(
             event_context=session.artifacts.get(
@@ -360,7 +380,7 @@ class NciEventOutputsSection(PipelineSection):
             ),
             selected_image_indices=session.artifacts.require("selected_image_indices"),
             img_datetimes=session.artifacts.require("image_times"),
-            img_series=session.artifacts.require("image_stack"),
+            img_series=images,
             avg_thickness_series=session.artifacts.require("image_metric_values"),
             echem_datetimes=echem_times,
             potential_series=echem_potential,
@@ -402,9 +422,10 @@ class ImageVideoSection(PipelineSection):
 
     def run(self, session, config):
         path = _category_dir(session, "videos") / f"{session.artifacts.require('experiment')}_images.mp4"
+        images, label = _ob_display(session, str(config.get("colorbar_label") or _local_image_label(session)))
         backends.nci_plots().make_nci_image_video_uniform_time(
             session.artifacts.require("image_times"),
-            session.artifacts.require("image_stack"),
+            images,
             str(path),
             fps=int(config.get("fps", 10)),
             dt_seconds=config.get("dt_seconds"),
@@ -415,7 +436,7 @@ class ImageVideoSection(PipelineSection):
             pixel_size=float(config.get("pixel_size_um", 55)),
             scalebar_length=float(config.get("scalebar_length_um", 5000)),
             scale_label=str(config.get("scalebar_label", "5 mm")),
-            cbar_label=str(config.get("colorbar_label") or _local_image_label(session)),
+            cbar_label=label,
             cbar_n_ticks=int(config.get("colorbar_ticks", 5)),
             render_3d=bool(config.get("render_3d", False)),
         )
@@ -457,9 +478,10 @@ class CombinedVideoSection(PipelineSection):
         from ..visualization import _display_image, disruption_events
         from ..pixel_states import is_beam_disruption
         from ..time_window import bounds
-        display_images = [_display_image(image, config) for image in session.artifacts.require("image_stack")]
-        display_min,display_max=_finite_stack_range(display_images)
         local_label=_local_image_label(session)
+        images, display_label = _ob_display(session, str(config.get("colorbar_label") or local_label))
+        display_images = [_display_image(image, config) for image in images]
+        display_min,display_max=_finite_stack_range(display_images)
         revised=session.config.get("workflow",{}).get("scientific_policy")=="v3"
         pixel_size=session.artifacts.get("pixel_size_um") if revised else config.get("pixel_size_um",55)
         scale_length=float(config.get("scalebar_length_um",5000))
@@ -483,7 +505,7 @@ class CombinedVideoSection(PipelineSection):
             pixel_size=float(pixel_size) if pixel_size is not None else None,
             scalebar_length=scale_length,
             scale_label=str(config.get("scalebar_label", "5 mm")),
-            colorbar_label=str(config.get("colorbar_label") or local_label),
+            colorbar_label=display_label,
             cbar_n_ticks=int(config.get("colorbar_ticks", 5)),
             thickness_layout=str(config.get("thickness_layout", "overlay")),
             thickness_traces=str(config.get("thickness_traces", "both")),

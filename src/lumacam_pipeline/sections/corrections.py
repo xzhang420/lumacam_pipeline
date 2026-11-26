@@ -147,6 +147,9 @@ def _v3_corrections(session, config, dataset, results_dir, *, plan_only=False):
     module = backends.nci_data()
     products = session.artifacts.require("source_products")
     evidence = validate_processing_correction_inputs(session.config,dataset,products)
+    planned_footprint = session.artifacts.get("expected_footprint_identity")
+    if planned_footprint and evidence.get("reference_identity") != planned_footprint:
+        raise ContractError("SOURCE_CONTENT_CHANGED", "The admitted batch footprint reference changed before correction.")
     options = correction_contract_options(session.config)
     beam = _optional_path(config.get("beamhistory_path")) if config.get("beam_enabled") is not False else None
     enabled_reference = config.get("reference_enabled") is not False
@@ -167,7 +170,7 @@ def _v3_corrections(session, config, dataset, results_dir, *, plan_only=False):
         reference_beam_integral_per_minute=reference_level,
         reference_bin_y=int(config.get("reference_bin_y",2)),reference_bin_x=int(config.get("reference_bin_x",2)),
         reference_final_subfolder=str(config.get("reference_final_subfolder","final")),
-        reference_thickness_um=float(config.get("reference_thickness_um",1)) if quantity["kind"]=="calibrated_thickness" else 1,
+        reference_thickness_um=float(config["reference_thickness_um"]) if (reference or prepared) and quantity["kind"]=="calibrated_thickness" else 1,
         clip_ob_to_small_roi_p5=bool(config.get("clip_reference",False)),
         ob_clip_roi=config.get("reference_clip_roi"),ob_clip_percentile=float(config.get("reference_clip_percentile",5)),
         tpx_time=float(config.get("tpx_time",2)),n_tpx_per_image=int(config.get("n_tpx_per_image",30)),
@@ -178,7 +181,11 @@ def _v3_corrections(session, config, dataset, results_dir, *, plan_only=False):
         nominal_exposure_seconds=config.get("nominal_exposure_seconds"),
         normalization_compatibility=config.get("normalization_compatibility") or session.config.get("shared_setup",{}).get("normalization_compatibility"),
         scientific_policy="v3",beam_enabled=bool(beam),output_quantity_kind=quantity['kind'],allow_partial=bool(config.get("allow_partial",False)),
-        plan_only=plan_only,expected_execution_id=session.artifacts.get('expected_dose_execution_id'),**options)
+        plan_only=plan_only,expected_execution_id=session.artifacts.get('expected_dose_execution_id'),
+        ob_footprint_recipe=config.get("ob_footprint_recipe"),
+        expected_footprint_identity=evidence.get("reference_identity") if config.get("ob_footprint_recipe") else None,
+        footprint_config=session.config if config.get("ob_footprint_recipe") else None,
+        compact_beam_log=session.artifacts.get('compact_beam_log', True),**options)
     if plan_only:
         verify_input_content_records(dependencies)
         return result
@@ -204,7 +211,7 @@ def _v3_corrections(session, config, dataset, results_dir, *, plan_only=False):
     basis = {"reference_beam_integral_per_minute":result.get("reference_beam_integral_per_minute"),
              "beam_correction_applied":bool(beam),
              "nominal_effective_exposure_s":nominal,"quantity_kind":quantity["kind"],"unit":quantity["unit"],
-             "reference_thickness_um":float(config.get("reference_thickness_um",1)) if quantity["kind"]=="calibrated_thickness" else None,
+             "reference_thickness_um":float(config["reference_thickness_um"]) if (reference or prepared) and quantity["kind"]=="calibrated_thickness" else None,
              "normalization_basis": None if beam else (config.get("normalization_compatibility") or normalization.get("normalization_basis")),
              "reference_image_sha256":normalization.get("image_sha256"),
              **({"reference_dose_estimated":True} if result.get("reference_dose_estimated") or normalization.get("reference_dose_estimated") else {})}
@@ -222,6 +229,9 @@ def _v3_corrections(session, config, dataset, results_dir, *, plan_only=False):
             f"{result['failed_source_count']} failed sample sources; "
             f"{result.get('upstream_reference_failed_source_count',0)} upstream reference omissions; "
             f"{result.get('incomplete_pixel_support_frame_count',0)} frames with incomplete pixel support.")
+    if result.get("ob_footprint"):
+        basis["ob_footprint"] = result["ob_footprint"]
+        basis["reference_identity"] = result["ob_footprint"]["identity"]
     return SectionOutcome("corrections",SectionState.COMPLETED,
         ("INCOMPLETE: explicitly published successful subset. " if incomplete else "")+"Prepared exact corrected source inventory."+support_notice+dose_contract.timing_notice(basis.get('timing_summary',{})),
         {"processed_image_dir":corrected_dir,"corrected_image_paths":[Path(path) for path in result["successful_outputs"]],
@@ -249,7 +259,11 @@ def _v3_background(session, config):
     generation_receipt=metadata_dir/'background_execution.json'
     path = _optional_path(shared_background_path(config))
     if path:
-        prepared_normalization(path,role="background",declaration=config.get("prepared_metadata"))
+        metadata = prepared_normalization(path,role="background",declaration=config.get("prepared_metadata"))
+        reference = session.artifacts.get("normalization_basis", {}).get("ob_footprint")
+        if reference and not all((metadata.get("ob_footprint") or {}).get(key) == reference[key]
+                                 for key in ("identity", "image_sha256", "maps_sha256")):
+            raise ContractError("NORMALIZATION_IDENTITY_MISMATCH", "Prepared BG did not use the executed footprint denominator and support.")
         background_path = Path(path)
         selection = None
     else:
@@ -288,8 +302,7 @@ def _v3_background(session, config):
         raise ContractError('OUTPUT_ALREADY_EXISTS','Pre-background frames already exist; choose a new Analysis name.')
     if selection is not None and not reuse_generated:
         metadata_dir.mkdir(parents=True,exist_ok=True)
-        tifffile.imwrite(background_path,selection['image'])
-        module._save_pixel_validity(background_path,selection)
+        module.write_background_image(background_path, selection, footprint_binding=selected_basis.get("ob_footprint"))
         write_prepared_normalization(background_path,selected_basis)
     background_dependencies=input_content_records([('prepared_background',background_path)])
     if input_dir == output:
@@ -354,6 +367,8 @@ class CorrectionSection(PipelineSection):
         results_dir = Path(session.artifacts.require("results_dir"))
         if is_v3(session.config):
             return _v3_corrections(session,config,dataset,results_dir)
+        if config.get("ob_footprint_recipe"):
+            raise ContractError("OB_FOOTPRINT_POLICY_REQUIRED", "Footprint correction requires scientific policy v3.")
         reference_dir = _optional_path(config.get("reference_dir"))
         beamhistory_path = _optional_path(config.get("beamhistory_path"))
         reference_beamhistory_path = _optional_path(config.get("reference_beamhistory_path"))
@@ -413,6 +428,7 @@ class CorrectionSection(PipelineSection):
             "file_filter": file_filter,
             "reference_beam_integral_per_minute": reference_integral,
             "reference_thickness_um": float(config.get("reference_thickness_um", 1.0)),
+            "compact_beam_log": session.artifacts.get("compact_beam_log", True),
         }
         if dataset.layout_type == "flat" and not processing:
             module = backends.exsitu_pipeline()

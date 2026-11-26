@@ -8,6 +8,8 @@ Choose the notebook for the work you intend to do. Each section runs independent
 | Measure or plot already-processed images, correlate optional electrochemistry, export tables or movies | [lumacam_visualization.ipynb](lumacam_visualization.ipynb) |
 | Reconstruct raw TPX3 events | Use measurement-control/reduction software outside this package |
 
+For comparisons across ex situ samples, named ROI counts or equivalent ⁶Li thickness, and circle or edge target resolution, use the **Ex situ sample analysis** panel or the `exsitu` command. [Ex situ guide](docs/exsitu-analysis.md)
+
 NCI means **neutron capture imaging**. An image value is not automatically thickness. [Terms and formulas](docs/glossary.md) explain the calibration and support requirements.
 
 ## Set up once; launch again later

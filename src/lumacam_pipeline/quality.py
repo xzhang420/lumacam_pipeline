@@ -2,7 +2,7 @@
 import numpy as np
 import pandas as pd
 
-from .measurements import region_mask
+from .measurements import region_mask, ob_measurement_policy
 from .reducers import pixel_support
 from .section import PipelineSection, SectionOutcome, SectionState
 
@@ -56,9 +56,13 @@ class ImageQualitySection(PipelineSection):
         rows = []
         states = session.artifacts.get('image_pixel_states')
         include_imputed,zero_policy=quality_policy(config,measurement)
+        ob_policy = ob_measurement_policy(measurement)
+        include_estimated = ob_policy == 'include_exploratory'
+        footprint = any(isinstance(state, dict) and 'ob_target' in state for state in (states or []))
         for i, image in enumerate(images):
             array = np.asarray(image)
-            eligible, imputed, masked, invalid = pixel_support(array, None if states is None else states[i], include_imputed=include_imputed)
+            eligible, imputed, masked, invalid = pixel_support(array, None if states is None else states[i],
+                include_imputed=include_imputed, include_ob_extrapolated=include_estimated)
             masked=masked|declared_masked
             eligible=eligible&~declared_masked
             zero_values=array[mask&eligible]
@@ -81,7 +85,7 @@ class ImageQualitySection(PipelineSection):
                 'include_imputed':include_imputed, 'zero_policy':zero_policy,
                 'configured_mask_excluded_pixels':int(declared_masked.sum()),'nominal_support_fraction':len(values)/int(mask.sum()),
                 'remaining_roi_support_fraction':len(values)/remaining if remaining else np.nan,
-                **stats, 'quality_flags':';'.join(flags)})
+                **stats, 'quality_flags':';'.join(flags), **({'ob_support_policy':ob_policy} if footprint else {})})
         table = pd.DataFrame(rows)
         baseline = config.get("baseline_indices") or []
         if isinstance(baseline, str): baseline = [int(i.strip()) for i in baseline.split(",") if i.strip()]
@@ -98,6 +102,8 @@ class ImageQualitySection(PipelineSection):
                    "baseline_is_independent": bool(config.get("baseline_is_independent", False)),
                    "outlier_rule": ">=100 pixels; brightest pixel >10% of variance and >median+20*(P90-P10); diagnostic only"}
         summary['electrode_diameter_mm'] = measurement.get('electrode_diameter_mm')
+        if footprint:
+            summary['ob_support_policy'] = ob_policy
         fit=config.get('centre_estimation') or {}
         summary['centre_estimation'] = fit if fit.get('roi')==measurement.get('roi') else {}
         if baseline:
@@ -113,7 +119,8 @@ class ImageQualitySection(PipelineSection):
         try:
             for axis, index in zip(axes, (0, peak)):
                 image = np.asarray(images[index], dtype=float).copy()
-                supported, _, _, _ = pixel_support(image, None if states is None else states[index], include_imputed=include_imputed)
+                supported, _, _, _ = pixel_support(image, None if states is None else states[index],
+                    include_imputed=include_imputed, include_ob_extrapolated=include_estimated)
                 supported &= ~declared_masked
                 image[~supported] = np.nan
                 finite = image[np.isfinite(image)]

@@ -8,6 +8,8 @@ import warnings
 
 import numpy as np
 
+from .ob_support import first_control, footprint_state, ob_masks, target_area
+
 
 @dataclass(frozen=True)
 class ReductionResult:
@@ -64,7 +66,7 @@ def reduce_stack(images, method='mean', *, eligible=None, imputed=None,
     return ReductionResult(values, nominal_count, valid_count, imputed_count)
 
 
-def pixel_support(image, state=None, *, include_imputed=True):
+def pixel_support(image, state=None, *, include_imputed=True, include_ob_extrapolated=True):
     """Return eligible, imputed, masked and invalid masks for a saved frame.
 
     States may be string arrays or dictionaries of boolean masks. Finite data
@@ -92,7 +94,13 @@ def pixel_support(image, state=None, *, include_imputed=True):
             known = np.char.startswith(values, 'imputed') | np.char.startswith(values, 'invalid') | (values == 'valid') | masked
             if not known.all():
                 raise ValueError('Unknown pixel state; expected valid, imputed, invalid or masked_out.')
-    eligible = ~invalid & ~masked & (include_imputed | ~imputed)
+    footprint = ob_masks(state, array.shape)
+    eligible_basis = True
+    if footprint is not None:
+        measured, estimated = footprint['ob_measured'], footprint['ob_extrapolated']
+        invalid |= ~(measured | estimated)
+        eligible_basis = measured | estimated if include_ob_extrapolated else measured
+    eligible = ~invalid & ~masked & (include_imputed | ~imputed) & eligible_basis
     return eligible, imputed, masked, invalid
 
 
@@ -134,6 +142,33 @@ def aggregate_frames(images, states, method='mean', *, quantity_kind=None, stric
     detail_names={key for state in states if isinstance(state,dict) for key in state if key.startswith(('reason_','imputed_'))}
     for name in detail_names:
         output_state[name]=np.any([np.asarray(state.get(name,np.zeros(np.shape(images[0]),bool))) if isinstance(state,dict) else np.zeros(np.shape(images[0]),bool) for state in states],axis=0)
+    shapes = np.shape(images[0])
+    footprints = [ob_masks(state, shapes) for state in states]
+    if any(mask is not None for mask in footprints):
+        template = next((state, mask) for state, mask in zip(states, footprints) if mask is not None)
+        target = target_area(*template)
+        first_values, first_imputed, estimated, unchecked = [], [], [], []
+        for image, state, mask, valid, geometric_mask in zip(images, states, footprints, supported, masks):
+            if mask is None:
+                if valid.any():
+                    raise ValueError('OB_FOOTPRINT_SUPPORT_MIXED: cannot pool footprint and unclassified contributors.')
+                first_values.append(np.full(shapes, np.nan))
+                first_imputed.append(np.zeros(shapes, bool))
+                estimated.append(np.zeros(shapes, bool))
+                unchecked.append(np.zeros(shapes, bool))
+            else:
+                if not np.array_equal(target_area(state, mask), target):
+                    raise ValueError('OB_FOOTPRINT_TARGET_MISMATCH: aggregated frames require the same target geometry.')
+                control, generic_imputation = first_control(image, state, mask)
+                first_values.append(np.where(geometric_mask, np.nan, control))
+                first_imputed.append(generic_imputation)
+                estimated.append(valid & mask['ob_extrapolated'])
+                unchecked.append(estimated[-1] & ~mask['ob_externally_checked'])
+        control = reduce_stack(first_values, method, imputed=first_imputed, nominal_count=nominal_count)
+        finite = np.isfinite(result.values)
+        estimated = np.any(estimated, axis=0) & finite
+        output_state.update(footprint_state(target, control.values, control.imputed_count > 0,
+                                            finite & ~estimated, estimated, externally_checked=~np.any(unchecked, axis=0)))
     return result, output_state
 
 
@@ -167,6 +202,23 @@ def spatial_average(image, state, factor, contributor_counts=None):
         for name,value in state.items():
             if name.startswith(('reason_','imputed_')):
                 output_state[name]=block(value).any(axis=(1,3))
+    footprint = ob_masks(state, array.shape)
+    if footprint is not None:
+        # A stored pixel represents one spatial class. Mask blocks spanning
+        # classes, an excluded detector pixel, or unrecovered support.
+        axes = (1, 3)
+        target = block(target_area(state, footprint)).mean(axis=axes)
+        measured = block(eligible & footprint['ob_measured']).all(axis=axes)
+        estimated = block(eligible & footprint['ob_extrapolated']).all(axis=axes)
+        values[~(measured | estimated)] = np.nan
+        output_state['invalid'] = ~np.isfinite(values) & ~output_masked
+        output_state['imputed'] &= np.isfinite(values)
+        first, first_imputed = first_control(array, state, footprint)
+        first = np.where(masked, np.nan, first)
+        first_values = block(first).mean(axis=axes)
+        output_state.update(footprint_state(target, first_values, block(first_imputed).any(axis=axes),
+                                            measured, estimated,
+                                            externally_checked=block(footprint['ob_externally_checked']).all(axis=axes)))
     counts = contributor_counts or {'nominal_count':1,'valid_count':eligible.astype(int),'imputed_count':(eligible&imputed).astype(int)}
     output_counts = {'nominal_count':int(counts['nominal_count'])*factor*factor,
         'valid_count':block(counts['valid_count']).sum(axis=(1,3)),

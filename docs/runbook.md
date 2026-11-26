@@ -1,5 +1,7 @@
 # Local runbook
 
+For named ROI comparisons and circle/edge resolution, use `python -m lumacam_pipeline exsitu --recipe RECIPE.json --output NEW_FOLDER --validate-only`, then repeat without `--validate-only` to publish. [Quantities, examples and output contract](exsitu-analysis.md)
+
 Use this bundle and its explicit task decisions. No private skill, previous conversation or remote service is needed. Preserve inputs and notebook files. Start by identifying **processing** or **analysis/visualization**; raw reduction is outside this package.
 
 For natural-language data-run requests, follow the
@@ -90,6 +92,74 @@ Finish by opening the actual representative figure and rendering PDF page 1. Che
 
 ## Public CLI and Python operations
 
+### Inspect a beam-correction log
+
+Use the recorded `beam_log_path` in `sections.obint_correction.extra` of the run's processing metadata. A relative path starts in the folder containing that metadata. New logs store detailed per-image evidence and a table of shared provenance in gzip JSON. The same loader also reads recorded historical CSVs.
+
+For example, after a direct processing call, use the returned path to export a spreadsheet of scalar fields on demand:
+
+```python
+from pathlib import Path
+from lumacam_pipeline.beam_log import export_beam_log_scalars, load_obint_beam_log
+
+log = Path(result["beam_log_path"])
+rows = load_obint_beam_log(log)
+export_beam_log_scalars(rows, log.with_name("obint_beam_log_scalars.csv"))
+```
+
+Use the detailed log for exposure windows, integrals for individual acquisition intervals, gap decisions and complete provenance. Specifying `compact_beam_log=False` on a supported direct processing call requests the additional scalar CSV alongside the detailed log. A spreadsheet alone cannot reconstruct that evidence. The detailed writer expects a `.json.gz` path. For a historical published compact log without a recorded checksum, use a new analysis name when rerunning corrections so the original log stays available.
+
+### Review persistent camera hot pixels
+
+Use the processing notebook's camera hot-pixel controls to inspect percentiles,
+choose the recurrence rule, preview candidate regions, and approve the regions
+to exclude. The Python API lives in `lumacam_pipeline.camera_hot_pixels`.
+Supply the exact ordered per-run count images for one experiment and variant.
+Confirm camera-grid alignment using the acquisition and reconstruction settings.
+
+```python
+from lumacam_pipeline.camera_hot_pixels import (
+    approve_camera_mask, inspect_camera_counts, preview_camera_mask,
+    render_camera_mask,
+)
+
+inspection = inspect_camera_counts(
+    count_paths, experiment=experiment, variant=variant,
+    alignment_confirmed=True,
+)
+print(inspection.rows)  # Per-frame P90/P95/P99 and coverage.
+
+# Example settings. Choose them for the selected data.
+options = dict(population="positive_only", percentile=95, multiplier=5,
+               recurrence_percent=20)
+candidates = preview_camera_mask(inspection, **options)
+print(candidates.regions)
+
+# Set approved_region_ids from your review of the regions.
+selected = preview_camera_mask(inspection, **options, regions=approved_region_ids)
+for figure in render_camera_mask(selected):
+    display(figure)  # In a notebook. Inspect these exact regions before approving.
+
+settings = approve_camera_mask(selected, approval_path)
+# Discover the same experiment and variant with a new Project > Analysis name.
+session.configure("images", **settings)
+```
+
+The approval file path and its SHA-256 are the processing image settings.
+Validate the normal processing actions before running them. Publication keeps
+the mask reason in frame support. Visualization uses those published states.
+Reuse the same source selection and approval file when resuming. A different
+stack or changed approval requires a new preview and a distinct result.
+
+For strict recurrence, pass `strict_recurrence=True`. A 10% rule then needs
+28 votes with 270 eligible frames. Pass `single_frame_multiplier=100` to add
+coordinates that exceed 100 times that frame’s percentile. Those coordinates
+are applied in their original acquisition slot. The approval records these
+coordinate lists and the chosen fixed regions together. The two options are
+off by default.
+
+### Correction and analysis contracts
+
 For v3 beam-active correction, raw sample and reference paths share own-dose
 normalization `f_i=D_i/D0`, with D0 the dose in a reference minute computed from the
 same selected reference-image windows. Pass the same variant, reference subfolder
@@ -176,12 +246,10 @@ The guards do not cover every non-recipe input: changing naive acquisition
 timezone/DST interpretation can change corrected-image time tags. Use a new
 Analysis name for those changes; an unchanged recipe is not proof of safety.
 
-There is also a pre-existing beam-active upstream-rerun limitation: changed image
-settings followed by corrections alone can replace a published config snapshot
-and make the existing result unreadable. This includes a corrections-only batch
-over a standalone publication without a matching completion record. Use a new
-Analysis name instead; the snapshot-preservation repair above covers beam-disabled
-v3 publications only.
+A v3 corrections/background rerun preserves the config snapshot and recipes
+bound by an existing published manifest, including for beam-active data. Use a
+new Analysis name for a changed downstream scientific recipe. Successful image
+or average publication owns the updated snapshot.
 
 Beam-disabled/legacy processing retains its previous arithmetic and pre-contract
 compatibility rules. Beam-only outputs use **counts per reference-minute dose**;
@@ -239,8 +307,11 @@ selected source inventory. Every sample row using an incomplete shared BG stays
 incomplete, even when all its own payloads and subtraction steps succeed; the
 inherited BG failure inventory is retained.
 
-Batch validation still probes the first selected source for its image shape. An
-unreadable first source can therefore block the batch even with partial permission.
+When partial processing is explicitly enabled, v3 batch validation checks sample
+shape using the first readable admitted contributor. Dry-run performs the batch
+checks before reporting readiness. Partial outputs retain their exclusions.
+Processing CLI exit codes are 0 for success, 1 for failure, and 3 for incomplete
+processing. Inspect the batch rows and manifests before handing data to analysis.
 
 On the active own-dose path, `CORRECTION_DTYPE_RANGE` and integer-output
 `CORRECTION_DTYPE_INVALID` are whole-job failures, including with partial
@@ -382,3 +453,5 @@ original beam log. Measurement/event CSVs expose interval types, timing confiden
 reasons and the selected display threshold. Missing-image cadence gaps remain
 separate inferred acquisition gaps; point timestamps do not establish exact
 outage boundaries. Review both supported-frame counts and placeholder counts.
+
+For a reference foil that covers part of the sample, use the [Partial reference coverage guide](ob-coverage.md). Report the area supported by measured reference pixels and identify any exploratory extension.

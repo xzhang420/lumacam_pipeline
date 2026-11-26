@@ -25,7 +25,7 @@ from .cycles import CycleSummarySection
 from .sections.electrochemistry import ElectrochemistrySection, SynchronizationSection
 from .sections.events import EventDetectionSection
 from .sections.nci import PlatingMetricsSection
-from .sections.outputs import CombinedPlotSection, CombinedVideoSection, NciEventOutputsSection, _category_dir
+from .sections.outputs import CombinedPlotSection, CombinedVideoSection, NciEventOutputsSection, _category_dir, _ob_display
 from .sections.tof import TimeOfFlightCubeSection
 
 TIMED_SECTIONS = {"synchronization", "event_detection", "combined_plot", "combined_video", "nci_event_outputs"}
@@ -223,12 +223,20 @@ class FrameFigureSection(PipelineSection):
 
     def run(self, session, config):
         import matplotlib.pyplot as plt
-        images = session.artifacts.require("image_stack")
         indices = image_indices(session, session.artifacts.require("selected_image_indices"), "panels")
         if not indices:
             raise ValueError("No selected images in this window. Choose frame indices inside it, or reset the window.")
-        if config.get("clean_layout", True) and not config.get("render_3d", False):
-            return self.clean_panel(session, config, images, indices)
+        clean = config.get("clean_layout", True) and not config.get("render_3d", False)
+        unit = session.artifacts.get("image_unit") or "a.u."
+        unit = "µm" if unit in {"um", "μm", "µm"} else unit
+        default_label = f"Image value ({unit})" if clean else session.artifacts.get("image_unit") or "Image intensity (a.u.)"
+        base_label = str(config.get("colorbar_label") or default_label)
+        explicit_limits = all(config.get(key) not in (None, "") for key in ("vmin", "vmax"))
+        images, label = _ob_display(session, base_label,
+                                    indices=indices if explicit_limits else None)
+        if clean:
+            panel_config = config if label == base_label else {**config, "colorbar_label": label}
+            return self.clean_panel(session, panel_config, images, indices)
         columns = max(1, min(int(config.get("columns") or 2), len(indices)))
         rows = (len(indices) + columns - 1) // columns
         surface = bool(config.get("render_3d", False))
@@ -245,7 +253,6 @@ class FrameFigureSection(PipelineSection):
                 artist = _draw_frame(axis, images[index], session, style, index, limits)
             for axis in list(axes.flat)[len(indices):]:
                 axis.set_visible(False)
-            label = str(config.get("colorbar_label") or session.artifacts.get("image_unit") or "Image intensity (a.u.)")
             if surface:
                 figure.colorbar(artist, cax=figure.add_axes([.9, .2, .02, .6]), label=label)
             else:
@@ -320,7 +327,7 @@ class FrameIndividualSection(FrameFigureSection):
         return f"frame_{index:05d}_{Path(session.artifacts.require('image_paths')[index]).stem}"
 
     def run(self, session, config):
-        images = session.artifacts.require("image_stack")
+        images, _ = _ob_display(session, "")
         raw = config.get("indices") or []
         if isinstance(raw, str):
             raw = [i.strip() for i in raw.split(",") if i.strip()]
@@ -373,7 +380,8 @@ class FrameVideoSection(PipelineSection):
                 {"image_video_status_path":status},metadata={"movie_status":"unavailable","deliverable_status":"incomplete"})
         plan, resolved = video_plan(session, config)
         fps = resolved["fps"]
-        images = session.artifacts.require("image_stack")
+        colour_label = str(config.get("colorbar_label") or session.artifacts.get("image_unit") or "Image intensity (a.u.)")
+        images, colour_label = _ob_display(session, colour_label)
         limits = _limits(images, config)
         surface = bool(config.get("render_3d", False))
         figure, axis = plt.subplots(figsize=tuple(config.get("figsize", (6, 6))), constrained_layout=not surface,
@@ -384,7 +392,6 @@ class FrameVideoSection(PipelineSection):
         saved_still=False
         try:
             colour_scale=ScalarMappable(norm=Normalize(*limits), cmap=config.get("cmap", "inferno"))
-            colour_label=str(config.get("colorbar_label") or session.artifacts.get("image_unit") or "Image intensity (a.u.)")
             if surface:
                 # Reserve space for the projected z label; a right-hand scale
                 # competes for the same pixels in square 3D movie frames.

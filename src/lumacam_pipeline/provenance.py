@@ -15,6 +15,8 @@ READ_ONLY_SECTIONS = {"project", "selection", "electrochemistry", "synchronizati
 
 def _settings(config):
     ignored = {"enabled", "verbose", "recompute", "prepared_reference_path", "collect_in_proposal", "filename"}
+    if not config.get('ob_footprint_recipe'):
+        ignored.add('ob_footprint_recipe')
     if uses_prepared_ob(config):
         ignored.discard("prepared_reference_path")
     return {key: value for key, value in config.items() if key not in ignored}
@@ -41,6 +43,11 @@ def recipe_for(session, section, *, source_stage=None):
             recipe["corrections"] = _settings(session.section_config("corrections"))
         if stage == "background":
             recipe["background"] = _settings(effective_background_settings(session.section_config("background")))
+    corrections = session.section_config('corrections')
+    if corrections.get('ob_footprint_recipe') and (section == 'corrections' or 'corrections' in recipe):
+        from .ob_footprint_io import recipe_inputs
+        _, inputs = recipe_inputs(corrections['ob_footprint_recipe'])
+        recipe['ob_footprint_inputs'] = inputs
     timing=session.config.get('timing',{})
     if (section in GUARDED_SECTIONS and timing.get('beam_gap_policy')=='bounded_hold'
             and session.config.get('corrections',{}).get('beam_enabled') is not False
@@ -55,6 +62,11 @@ def record_path(session):
 
 
 def check_recipe(session, section):
+    # This hook precedes project/config saves for all public action sequences,
+    # including callers using the historical session API or policy.
+    from .preflight import validate_camera_hot_pixel_scope
+    validate_camera_hot_pixel_scope(session.config, dataset=session.artifacts.get('dataset'),
+        products=session.artifacts.get('source_products'), experiment=session.artifacts.get('experiment'))
     if session.config.get("workflow", {}).get("role") == "visualization":
         return
     if (section == "images" and session.config.get("workflow", {}).get("role") != "processing"
@@ -64,6 +76,16 @@ def check_recipe(session, section):
     if section not in GUARDED_SECTIONS or path is None or not path.exists():
         return
     records = json.loads(path.read_text(encoding="utf-8"))
+    if section in {"corrections", "background"}:
+        from .dose_normalization import active
+        from .handover import MANIFEST
+        from .time_contract import ContractError
+        if active(session.config) and (path.parent.parent / MANIFEST).is_file():
+            stage = "background" if session.section_config("background").get("enabled", False) else "corrections"
+            for downstream in ("images", "average"):
+                if downstream in records and records[downstream] != recipe_for(session, downstream, source_stage=stage):
+                    raise ContractError("DOSE_OUTPUT_CONFLICT",
+                        f"Published {downstream} settings or source stage changed. Choose a new Analysis name.")
     saved = records.get(section)
     average_stage = records.get("average", {}).get("source_stage")
     filtered_chain_changed = False
@@ -101,13 +123,11 @@ def record_success(session, section):
         return
     from .handover import atomic_json, publish_processed_dataset
     from .prepared_inputs import is_v3
-    from .dose_normalization import active
     from .handover import MANIFEST
     if (section in {'corrections','background'} and is_v3(session.config)
-            and not active(session.config) and (path.parent.parent/MANIFEST).is_file()):
-        # The inactive publication guard has established the same scientific
-        # chain. Upstream reruns must retain the manifest-bound snapshot and
-        # recipes; a successful downstream publication owns their refresh.
+            and (path.parent.parent/MANIFEST).is_file()):
+        # Only a successful downstream publication may replace its bound
+        # snapshot and recipes, including when beam correction is active.
         return
     # Capture previous immutable evidence so a later failure cannot corrupt an
     # already published dataset's snapshot/recipe dependencies.

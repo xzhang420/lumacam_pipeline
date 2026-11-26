@@ -36,6 +36,29 @@ def core_issues():
     return [{'package':name,**row} for name,row in dependency_status().items() if not row['import_ok']]
 
 
+def pipeline_source():
+    """Identify the imported source even in a dirty checkout or a standalone install."""
+    import hashlib
+    package = Path(__file__).resolve().parent
+    fingerprint = hashlib.sha256()
+    for path in sorted(package.rglob("*.py")):
+        fingerprint.update(path.relative_to(package).as_posix().encode() + b"\0")
+        fingerprint.update(hashlib.sha256(path.read_bytes()).digest())
+    result = {"package_path": str(package), "python_source_sha256": fingerprint.hexdigest(),
+              "git_head": None, "git_changes": None}
+    if package.parent.name == "src" and (package.parent.parent / "pyproject.toml").is_file():
+        root = package.parent.parent
+        def git(*args):
+            return subprocess.check_output(["git", "--no-optional-locks", "-C", str(root), *args],
+                                           stderr=subprocess.DEVNULL, timeout=5, text=True)
+        try:
+            result["git_head"] = git("rev-parse", "--verify", "HEAD").strip()
+            result["git_changes"] = git("status", "--short", "--untracked-files=all", "--", ".").splitlines()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return result
+
+
 def doctor():
     from . import __version__
     imports = dependency_status(include_notebook=True)
@@ -57,7 +80,7 @@ def doctor():
     inherited=False
     if environment_config.is_file():
         inherited=any(line.strip().casefold()=='include-system-site-packages = true' for line in environment_config.read_text(encoding='utf-8-sig').splitlines())
-    return {'pipeline_version':__version__,'python':sys.version.split()[0],'executable':sys.executable,
+    return {'pipeline_version':__version__,'pipeline_source':pipeline_source(),'python':sys.version.split()[0],'executable':sys.executable,
             'platform':platform.platform(),'packages':{name:row['installed_version'] for name,row in imports.items()},
             'imports':imports,'ffmpeg':ffmpeg,'ffmpeg_version':ffmpeg_version,'core_ready':core,
             'notebook_ready':core and notebook,'video_ready':core and bool(ffmpeg),

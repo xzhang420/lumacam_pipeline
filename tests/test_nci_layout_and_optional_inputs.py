@@ -1,4 +1,6 @@
 import os
+import csv
+import hashlib
 import json
 import shutil
 import sys
@@ -691,6 +693,51 @@ class NciLayoutCompatibilityTests(unittest.TestCase):
 
 
 class ExSituOptionalCorrectionTests(unittest.TestCase):
+    def test_flat_legacy_session_uses_compact_log_with_explicit_flag_options(self):
+        from lumacam_pipeline.presets import create_session
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data_dir = root / "flat"
+            raw_dir = data_dir / "tpx3Files"
+            raw_dir.mkdir(parents=True)
+            tifffile.imwrite(data_dir / "sample_3to1000.tiff", np.full((4, 4), 10., dtype=np.float32))
+            raw = raw_dir / "raw_000.tpx3"
+            raw.write_bytes(b"synthetic timestamp carrier")
+            base = 1_700_000_000
+            os.utime(raw, (base, base))
+            beam_path = root / "beam.csv"
+            write_constant_beam_history(beam_path, base)
+            session = create_session("exsitu", {
+                "project": {"data_path": str(data_dir), "variant": "3to1000"},
+                "corrections": {"beamhistory_path": str(beam_path), "reference_beam_integral_per_minute": 3000.,
+                                "tpx_time": 2, "n_tpx_per_image": 1, "verbose": False},
+                "background": {"enabled": False},
+                "reports": {"enabled": False},
+            })
+            outcome = session.run("project")
+            self.assertEqual(outcome.state.value, "completed", outcome.message)
+            self.assertEqual(session.artifacts.require("dataset").layout_type, "flat")
+            for requested_flag in (None, True, False):
+                with self.subTest(compact_beam_log=requested_flag):
+                    if requested_flag is not None:
+                        session.artifacts.put("compact_beam_log", requested_flag, "test")
+                    outcome = session.run("corrections")
+                    self.assertEqual(outcome.state.value, "completed", outcome.message)
+                    result = session.artifacts.require("correction_result")
+                    self.assertTrue(result["intensity_corrected"])
+                    self.assertEqual(result["beam_log_count"], 1)
+                    path = Path(result["beam_log_path"])
+                    self.assertEqual(path.name, "obint_beam_log.json.gz")
+                    self.assertEqual(path.parent.name, "processing")
+                    scalar_path = path.with_name("obint_beam_log_scalars.csv")
+                    self.assertEqual(scalar_path.exists(), requested_flag is False)
+                    row, = operando_data.load_obint_beam_log(path)
+                    self.assertEqual(row["total_beam_integral"], 200.)
+                    self.assertEqual(row["relative_factor"], 2.)
+                    corrected, = Path(result["obint_corrected_dir"]).glob("*.tiff")
+                    np.testing.assert_allclose(tifffile.imread(corrected), 5.)
+
     def test_v2_discovery_and_no_optional_inputs(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -712,6 +759,14 @@ class ExSituOptionalCorrectionTests(unittest.TestCase):
             self.assertFalse(result["ob_corrected"])
             self.assertFalse(result["background_corrected"])
             self.assertIsNone(result["final_dir"])
+            self.assertIsNone(result["beam_log_path"])
+            self.assertIsNone(result["beam_log_scalar_path"])
+            self.assertIsNone(result["beam_log_sha256"])
+            self.assertEqual(result["beam_log_count"], 0)
+            metadata = json.loads(Path(result["metadata_path"]).read_text())
+            extra = metadata["sections"]["obint_correction"]["extra"]
+            self.assertIsNone(extra["beam_log_path"])
+            self.assertEqual(extra["beam_log_count"], 0)
             np.testing.assert_allclose(
                 tifffile.imread(result["average_path"]),
                 np.full((4, 4), 10.5, dtype=np.float32),
@@ -762,24 +817,55 @@ class ExSituOptionalCorrectionTests(unittest.TestCase):
             beam_path = root / "beam.csv"
             write_constant_beam_history(beam_path, base_timestamp)
 
-            result = run_exsitu_pipeline(
-                data_dir=layout_root / "final" / "exsitu",
-                beamhistory_path=beam_path,
-                reference_beam_integral_per_minute=6000.0,
-                results_dir=root / "results_exsitu",
-                verbose=False,
-            )
-            self.assertTrue(result["intensity_corrected"])
-            rows = operando_data.load_obint_beam_log(result["beam_log_path"])
-            self.assertEqual(rows[0]["exposure_timing_source"], "manifest")
-            self.assertAlmostEqual(rows[0]["total_effective_exposure_s"], 4.0)
-            self.assertEqual(rows[0]["tpx_file_count"], 2)
-            self.assertEqual(rows[0]["input_tpx_file_count"], 3)
-            self.assertEqual(rows[0]["excluded_tpx_file_count"], 1)
-            self.assertEqual(rows[0]["excluded_tpx_files"], "raw_002.tpx3")
-            self.assertAlmostEqual(rows[0]["total_beam_integral"], 400.0)
-            self.assertAlmostEqual(rows[0]["effective_exposure_fraction"], 4.0 / 4.25)
-            self.assertAlmostEqual(rows[0]["relative_factor"], 4.0 / 4.25)
+            data_dir = layout_root / "final" / "exsitu"
+            for organized in (True, False):
+                with self.subTest(organized=organized):
+                    results_dir = root / ("organized" if organized else "flat")
+                    records = results_dir / "processing" if organized else results_dir
+                    options = {"compact_beam_log": False} if not organized else {}
+                    result = run_exsitu_pipeline(
+                        data_dir=data_dir,
+                        beamhistory_path=beam_path,
+                        reference_beam_integral_per_minute=6000.0,
+                        results_dir=results_dir,
+                        organized_output=organized,
+                        verbose=False,
+                        **options,
+                    )
+                    self.assertTrue(result["intensity_corrected"])
+                    metadata_path = records / "processing_metadata.json"
+                    self.assertEqual(Path(result["metadata_path"]), metadata_path)
+                    metadata = json.loads(metadata_path.read_text())
+                    extra = metadata["sections"]["obint_correction"]["extra"]
+                    self.assertEqual(extra["beam_log_path"], "obint_beam_log.json.gz")
+                    self.assertEqual(extra["beam_log_count"], 1)
+                    log_path = records / extra["beam_log_path"]
+                    self.assertEqual(Path(result["beam_log_path"]), log_path)
+                    self.assertEqual(extra["beam_log_sha256"], hashlib.sha256(log_path.read_bytes()).hexdigest())
+                    self.assertEqual(result["beam_log_sha256"], extra["beam_log_sha256"])
+                    self.assertEqual(result["beam_log_count"], 1)
+                    self.assertFalse((records / "obint_beam_log.csv").exists())
+                    row, = operando_data.load_obint_beam_log(log_path)
+                    self.assertEqual(row["exposure_timing_source"], "manifest")
+                    self.assertAlmostEqual(row["total_effective_exposure_s"], 4.0)
+                    self.assertEqual(row["tpx_file_count"], 2)
+                    self.assertEqual(row["input_tpx_file_count"], 3)
+                    self.assertEqual(row["excluded_tpx_file_count"], 1)
+                    self.assertEqual(row["excluded_tpx_files"], "raw_002.tpx3")
+                    self.assertAlmostEqual(row["total_beam_integral"], 400.0)
+                    self.assertAlmostEqual(row["effective_exposure_fraction"], 4.0 / 4.25)
+                    self.assertAlmostEqual(row["relative_factor"], 4.0 / 4.25)
+                    np.testing.assert_allclose(tifffile.imread(result["average_path"]), np.full((4, 4), 10.625))
+                    scalars = records / "obint_beam_log_scalars.csv"
+                    if organized:
+                        self.assertIsNone(result["beam_log_scalar_path"])
+                        self.assertFalse(scalars.exists())
+                    else:
+                        self.assertEqual(Path(result["beam_log_scalar_path"]), scalars)
+                        with scalars.open(newline="") as handle:
+                            inspection, = csv.DictReader(handle)
+                        self.assertAlmostEqual(float(inspection["relative_factor"]), 4.0 / 4.25)
+                        self.assertNotIn("tpx3_beam_integrals_json", inspection)
 
 
 class NciOnlyPlotTests(unittest.TestCase):

@@ -160,6 +160,299 @@ class LumacamPipelineGUI:
                            self.w.HTML("<small>Load images publishes a portable stack in images/processed_frames/ and processing/processed_dataset.json. Use the visualization notebook for figures and videos.</small>"))
         self.inspect_layout_btn.on_click(self._inspect_processing_layout)
         self.qc_button.on_click(self._preview_processed_frame)
+        self._add_camera_mask_controls(images)
+
+    def _add_camera_mask_controls(self, images):
+        """Review fixed camera-coordinate exclusions separately from gamma filtering."""
+        self._camera_inspection = None
+        self._camera_preview = None
+        self._camera_review_identity = None
+        self._camera_updating = False
+        self.camera_alignment = self._checkbox("I confirm the selected original frames share the same camera-coordinate grid")
+        self.camera_inspect_btn = self._button("Inspect original count percentiles")
+        self.camera_table = self.w.HTML()
+        self.camera_population = self.w.Dropdown(
+            description="Percentile population", value="",
+            options=(("Choose a population", ""), ("Positive pixels (recommended for sparse counts)", "positive_only"),
+                     ("All valid pixels (includes measured zeros)", "all_valid")),
+            style={"description_width": "initial"}, layout=self.w.Layout(width="95%"))
+        self.camera_percentile = self._text("Percentile (0–100; required)")
+        self.camera_multiplier = self._text("Brightness multiplier (required)")
+        self.camera_recurrence = self._text("Recurrence (% of eligible frames; required)")
+        self.camera_minimum_hits = self._text("Optional minimum hits (blank = no guard)")
+        self.camera_minimum_population = self._text("Optional minimum percentile population (blank = no guard)")
+        self.camera_candidates_btn = self._button("Find candidate regions (read-only)")
+        self.camera_regions = self.w.SelectMultiple(description="Regions to exclude", options=(), value=(), rows=6,
+            style={"description_width": "initial"}, layout=self.w.Layout(width="95%"))
+        self.camera_preview_btn = self._button("Preview selected regions (read-only)")
+        self.camera_confirm = self._checkbox("I approve the displayed selected-region mask for this exact input and settings")
+        self.camera_approve_btn = self._button("Save approved mask and enable", "warning")
+        self.camera_approve_btn.disabled = True
+        self.camera_saved_path = self._text("Existing approved mask file")
+        self.camera_load_btn = self._button("Load approved mask and enable")
+        self.camera_disable_btn = self._button("Disable fixed camera mask")
+        self.camera_active_status = self.w.HTML("<small>Active fixed camera mask: disabled.</small>")
+        self.camera_status = self.w.HTML("<small>Fixed camera mask disabled. No scientific cutoffs are selected.</small>")
+        self.camera_output = self.w.Output()
+        box = self.w.Accordion(children=[self._section([
+            self.w.HTML("<p>Review recurring bright regions in <b>original reconstructed counts</b> from one experiment and variant. "
+                        "This fixed exclusion is separate from the per-frame white-spot filter. "
+                        "A recurring real feature can also be a candidate. Select only regions justified for exclusion. "
+                        "Use a named <b>Analysis name</b> before enabling a mask.</p>"),
+            self.camera_alignment, self.camera_inspect_btn, self.camera_table,
+            self.camera_population, self.camera_percentile, self.camera_multiplier,
+            self.camera_recurrence, self.camera_minimum_hits, self.camera_minimum_population,
+            self.camera_candidates_btn, self.camera_regions, self.camera_preview_btn,
+            self.camera_output, self.camera_confirm, self.camera_approve_btn,
+            self.camera_saved_path, self._row([self.camera_load_btn, self.camera_disable_btn]),
+            self.camera_active_status, self.camera_status,
+        ])], selected_index=None)
+        box.set_title(0, "Fixed camera hot-pixel mask (optional; explicit review)")
+        images.children = (*images.children, box)
+        for button, callback in ((self.camera_inspect_btn, self._inspect_camera_counts),
+                                 (self.camera_candidates_btn, self._find_camera_candidates),
+                                 (self.camera_preview_btn, self._preview_camera_regions),
+                                 (self.camera_approve_btn, self._approve_camera_regions),
+                                 (self.camera_load_btn, self._load_camera_mask),
+                                 (self.camera_disable_btn, self._disable_camera_mask)):
+            button.on_click(lambda _, callback=callback: self._camera_action(callback))
+        for field in (self.data_path, self.experiment, self.variant, self.images_pattern,
+                      self.metadata_pattern, self.run_regex, self.camera_alignment):
+            field.observe(self._camera_sources_changed, names="value")
+        for field in (self.camera_population, self.camera_percentile, self.camera_multiplier,
+                      self.camera_recurrence, self.camera_minimum_hits, self.camera_minimum_population):
+            field.observe(self._camera_settings_changed, names="value")
+        self.camera_regions.observe(self._invalidate_camera_preview, names="value")
+        self.analysis_name.observe(self._invalidate_camera_preview, names="value")
+
+    def _camera_action(self, callback):
+        try:
+            return callback()
+        except Exception as exc:
+            self.camera_status.value = "<b>Blocked:</b> " + escape(str(exc))
+
+    def _invalidate_camera_preview(self, _=None):
+        if self._camera_updating:
+            return
+        self._camera_preview = None
+        self._camera_review_identity = None
+        self.camera_confirm.value = False
+        self.camera_approve_btn.disabled = True
+        self.camera_status.value = "<small>Pending approval cleared. Preview the current selected regions before approving.</small>"
+
+    def _camera_settings_changed(self, _=None):
+        self._invalidate_camera_preview()
+        self._camera_updating = True
+        try:
+            self.camera_regions.options = ()
+        finally:
+            self._camera_updating = False
+
+    def _camera_sources_changed(self, _=None):
+        self._camera_settings_changed()
+        self._camera_inspection = None
+        self.camera_table.value = ""
+
+    def _camera_sources(self):
+        from .preflight import selected_processing_products
+        if not self.experiment.value.strip() or not self.variant.value.strip():
+            raise ValueError("Select one experiment and one image variant before inspecting camera counts.")
+        config = self._discovery_config()
+        config["project"].update(experiment=self.experiment.value, variant=self.variant.value)
+        dataset, products = selected_processing_products(config)
+        if not products or any(not product.run or product.aggregate or product.experiment != dataset.experiment
+                               for product in products):
+            raise ValueError("Camera masking requires verified original per-run count products; aggregate or unassigned images are unavailable.")
+        if dataset.proposal_root is None:
+            raise ValueError("Camera mask approval requires a proposal analysis area; use an explicit per-run layout mapping.")
+        return dataset, tuple(product.path for product in products)
+
+    def _camera_source_identity(self, dataset, paths):
+        return (str(Path(self.data_path.value).expanduser().resolve()), str(dataset.proposal_root),
+                dataset.experiment, str(self.variant.value), tuple(str(path.resolve()) for path in paths),
+                bool(self.camera_alignment.value), str(self.session.section_config("project").get("product_kinds", "final")))
+
+    def _camera_identity(self):
+        dataset, paths = self._camera_sources()
+        return (self._camera_source_identity(dataset, paths), str(self.analysis_name.value),
+                self.camera_population.value, self.camera_percentile.value, self.camera_multiplier.value,
+                self.camera_recurrence.value, self.camera_minimum_hits.value, self.camera_minimum_population.value,
+                tuple(self.camera_regions.value))
+
+    @staticmethod
+    def _camera_html_table(rows, title):
+        columns = list(dict.fromkeys(key for row in rows for key in row))
+        return ("<b>" + escape(title) + "</b><div style='overflow:auto'><table><tr>"
+                + "".join("<th>" + escape(str(key)) + "</th>" for key in columns) + "</tr>"
+                + "".join("<tr>" + "".join("<td>" + escape(str(row.get(key, ""))) + "</td>"
+                                            for key in columns) + "</tr>" for row in rows)
+                + "</table></div>")
+
+    def _inspect_camera_counts(self, _=None):
+        from .camera_hot_pixels import inspect_camera_counts
+        self._camera_sources_changed()
+        dataset, paths = self._camera_sources()
+        inspection = inspect_camera_counts(paths, experiment=dataset.experiment, variant=self.variant.value,
+                                           alignment_confirmed=self.camera_alignment.value)
+        self._camera_inspection = inspection
+        self._camera_inspection_sources = self._camera_source_identity(dataset, paths)
+        # The core supplies population-labeled P90/P95/P99 and accounting columns.
+        from dataclasses import asdict, is_dataclass
+        rows = []
+        for original in inspection.rows:
+            row = asdict(original) if is_dataclass(original) else dict(original)
+            for population, quantiles in row.pop("percentiles").items():
+                row.update({population + " " + name + " (counts)": value for name, value in quantiles.items()})
+            rows.append(row)
+        self.camera_table.value = self._camera_html_table(rows,
+            "Original per-frame reconstructed counts: all-valid and positive populations")
+        self.camera_status.value = "<small>Percentiles inspected. Choose the population and cutoffs, then find candidate regions. No mask saved.</small>"
+        return inspection
+
+    def _camera_parameters(self):
+        dataset, paths = self._camera_sources()
+        inspection = self._camera_inspection
+        if (inspection is None or self._camera_source_identity(dataset, paths) != self._camera_inspection_sources
+                or inspection.experiment != dataset.experiment or inspection.variant != self.variant.value
+                or tuple(str(Path(path).resolve()) for path in inspection.paths) != tuple(str(path.resolve()) for path in paths)
+                or inspection.alignment_confirmed is not True or self.camera_alignment.value is not True):
+            raise ValueError("Inspect the current original count selection first.")
+        if not self.camera_population.value or any(not field.value.strip() for field in
+                (self.camera_percentile, self.camera_multiplier, self.camera_recurrence)):
+            raise ValueError("Choose population, percentile, brightness multiplier and recurrence percentage explicitly.")
+        return dict(population=self.camera_population.value, percentile=self.camera_percentile.value.strip(),
+                    multiplier=self.camera_multiplier.value.strip(), recurrence_percent=self.camera_recurrence.value.strip(),
+                    minimum_hits=int(self.camera_minimum_hits.value) if self.camera_minimum_hits.value.strip() else None,
+                    minimum_population=int(self.camera_minimum_population.value) if self.camera_minimum_population.value.strip() else None)
+
+    def _show_camera_preview(self, preview):
+        from .camera_hot_pixels import render_camera_mask
+        import matplotlib.pyplot as plt
+        with self.camera_output:
+            self.camera_output.clear_output(wait=True)
+            print("Candidate exclusions pending review; no inference of camera fault.")
+            print(f"Selected frames: {preview.statistics['selected_frames']}; candidate pixels: "
+                  f"{preview.statistics['candidate_pixels']}; selected pixels: {preview.statistics['selected_pixels']}; "
+                  f"low-coverage candidate pixels: {preview.statistics['low_coverage_candidate_pixels']}.")
+            def vote(extreme):
+                return f"{extreme['hits']}/{extreme['eligible_frames']} ({extreme['percent']:.6g}%) at y,x={extreme['coordinate_yx']}"
+            region_rows = [{"Region": row["id"], "Selected": row["selected"], "Pixels": row["pixels"],
+                            "Minimum recurrence (hits/eligible frames)": vote(row["recurrence_extrema"]["minimum"]),
+                            "Maximum recurrence (hits/eligible frames)": vote(row["recurrence_extrema"]["maximum"]),
+                            "Minimum coverage of selected stack": row["minimum_coverage"],
+                            "Low coverage; review": row["low_coverage"]} for row in preview.regions]
+            self.display(self.w.HTML(self._camera_html_table(region_rows, "Region evidence")))
+            threshold_rows = [{"Frame": row["index"], "Percentile population size": row["population_size"],
+                               "Expected tail pixels": row["expected_tail_pixels"], "Percentile (counts)": row["percentile_value"],
+                               "Strictly greater than (counts)": row["threshold"],
+                               "Unavailable reason": row["unavailable_reason"], "Diagnostics": row.get("diagnostics", [])}
+                              for row in preview.statistics["thresholds"]]
+            self.display(self.w.HTML(self._camera_html_table(threshold_rows, "Per-frame voting thresholds")))
+            frame_rows = []
+            for row in preview.statistics["frames"]:
+                duration = row.get("duration_s", preview.inspection.rows[row["index"]].get("duration_s"))
+                frame_rows.append({"Frame": row["index"], "Exposure duration (s)": duration if duration is not None else "unknown",
+                                   "Eligible pixels": row["eligible_pixels"], "Retained pixels": row["retained_pixels"],
+                                   "Excluded area fraction": row["excluded_area_fraction"],
+                                   "Removed count fraction": row["removed_count_fraction"],
+                                   "Original mean (counts/pixel)": row["original_mean_counts"],
+                                   "Retained mean (counts/pixel)": row["retained_mean_counts"]})
+            self.display(self.w.HTML(self._camera_html_table(frame_rows, "Area, count removal and retained support")))
+            for figure in render_camera_mask(preview):
+                self.display(figure)
+                plt.close(figure)
+
+    def _find_camera_candidates(self, _=None):
+        from .camera_hot_pixels import preview_camera_mask
+        self._invalidate_camera_preview()
+        preview = preview_camera_mask(self._camera_inspection, **self._camera_parameters())
+        self._camera_updating = True
+        try:
+            self.camera_regions.options = tuple((f"Region {region['id']}: {region['pixel_count']} pixels", region['id'])
+                                                for region in preview.regions)
+            self.camera_regions.value = ()
+        finally:
+            self._camera_updating = False
+        self._show_camera_preview(preview)
+        self.camera_status.value = "<small>Candidate preview shown. Select regions and preview that subset before approval. No mask saved.</small>"
+        return preview
+
+    def _preview_camera_regions(self, _=None):
+        from .camera_hot_pixels import preview_camera_mask
+        self._invalidate_camera_preview()
+        if not self.camera_regions.value:
+            raise ValueError("Select at least one candidate region to exclude.")
+        preview = preview_camera_mask(self._camera_inspection, **self._camera_parameters(), regions=tuple(self.camera_regions.value))
+        self._show_camera_preview(preview)
+        self._camera_preview = preview
+        self._camera_review_identity = self._camera_identity()
+        self.camera_approve_btn.disabled = False
+        self.camera_status.value = "<small>Selected-region preview shown. Review before/after, histogram and removed area/signal, then explicitly confirm approval.</small>"
+        return preview
+
+    def _require_camera_alternative(self):
+        if not self.analysis_name.value.strip():
+            raise ValueError("Choose a named Analysis name alternative before enabling a camera mask.")
+        from .paths import validate_output_name
+        validate_output_name(self.analysis_name.value, field="Analysis name")
+
+    def _approve_camera_regions(self, _=None):
+        from .camera_hot_pixels import approve_camera_mask
+        from uuid import uuid4
+        self._require_camera_alternative()
+        if self._camera_preview is None or self._camera_review_identity != self._camera_identity():
+            raise ValueError("Preview the current selected regions and settings before approval.")
+        self._camera_parameters()  # Recheck the inspected dataset, exact paths, variant and grid at publication.
+        if self._camera_preview.inspection is not self._camera_inspection:
+            raise ValueError("Preview the current inspected count selection before approval.")
+        if not self.camera_confirm.value:
+            raise ValueError("Explicitly confirm approval of the displayed selected-region preview first.")
+        dataset, _ = self._camera_sources()
+        path = analysis_root_for_proposal(dataset.proposal_root) / "camera_hot_pixel_masks" / (uuid4().hex + ".json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        values = approve_camera_mask(self._camera_preview, path)
+        self.session.configure("images", **values)
+        self.camera_saved_path.value = str(values["camera_hot_pixel_mask_path"])
+        self._invalidate_camera_preview()
+        self._refresh_camera_active_status()
+        self.camera_status.value = "<small>Approved fixed mask enabled: <code>" + escape(str(path)) + "</code>. Save the processing config to retain this choice.</small>"
+        return values
+
+    def _load_camera_mask(self, _=None):
+        from .camera_hot_pixels import load_camera_mask
+        from hashlib import sha256
+        self._require_camera_alternative()
+        dataset, paths = self._camera_sources()
+        path = Path(self.camera_saved_path.value).expanduser().resolve()
+        active = self.session.section_config("images")
+        known_path = active.get("camera_hot_pixel_mask_path")
+        known_digest = active.get("camera_hot_pixel_mask_sha256")
+        digest = (known_digest if known_path and Path(known_path).expanduser().resolve() == path
+                  else sha256(path.read_bytes()).hexdigest())
+        load_camera_mask(path, digest, experiment=dataset.experiment, variant=self.variant.value, paths=paths)
+        values = {"camera_hot_pixel_mask_path": str(path), "camera_hot_pixel_mask_sha256": digest}
+        self.session.configure("images", **values)
+        self._invalidate_camera_preview()
+        self._refresh_camera_active_status()
+        self.camera_status.value = "<small>Verified approved fixed mask enabled: <code>" + escape(str(path)) + "</code>.</small>"
+        return values
+
+    def _disable_camera_mask(self, _=None):
+        self.session.configure("images", camera_hot_pixel_mask_path="", camera_hot_pixel_mask_sha256="")
+        images = self.session.section_config("images")
+        images.pop("camera_hot_pixel_mask_path", None)
+        images.pop("camera_hot_pixel_mask_sha256", None)
+        self._invalidate_camera_preview()
+        self._refresh_camera_active_status()
+        self.camera_status.value = "<small>Fixed camera mask disabled. Existing approved evidence is preserved. Save the config to retain this choice.</small>"
+
+    def _refresh_camera_active_status(self):
+        images = self.session.section_config("images")
+        path = images.get("camera_hot_pixel_mask_path")
+        self.camera_active_status.value = ("<small>Active fixed camera mask: <code>" + escape(str(path))
+            + "</code><br>SHA-256: <code>" + escape(str(images.get("camera_hot_pixel_mask_sha256", "")))
+            + "</code>. Editing a preview does not replace this saved approval.</small>" if path
+            else "<small>Active fixed camera mask: disabled.</small>")
 
     def _inspect_processing_layout(self, _=None):
         import json
@@ -459,6 +752,8 @@ class LumacamPipelineGUI:
         self.batch_clear_btn = self._button("Clear selected")
         self._batch_all_names = ()
         self._batch_visible_names = ()
+        self.ob_batch_map = self._text('Per-experiment OB recipes (optional JSON)')
+        self.ob_batch_browse = self._button('Browse')
         self.batch_sections = self.w.SelectMultiple(
             description="Processing sections",
             options=tuple((label, section) for section, label in BATCH_SECTION_LABELS.items() if section != "project"),
@@ -635,6 +930,7 @@ class LumacamPipelineGUI:
                 ),
             ),
             self.batch_sections,
+            *([self._path_row(self.ob_batch_map, self.ob_batch_browse)] if self.workspace == 'processing' else []),
             self.batch_overwrite,
             self._row([self.batch_validate_btn, self.batch_run_btn]),
             self.batch_status_html,
@@ -646,6 +942,9 @@ class LumacamPipelineGUI:
             self.ob_integral,
         ])], selected_index=None)
         self.legacy_reference.set_title(0, "Advanced / legacy OB settings")
+        if self.workspace == 'processing':
+            from .ob_footprint_gui import FootprintEditor
+            self.ob_footprint_editor = FootprintEditor(self)
         corrections = self._section([
             self.w.HTML(
                 "<p>Select the <b>processed, averaged OB TIFF</b> and, if needed, the "
@@ -658,6 +957,7 @@ class LumacamPipelineGUI:
             ),
             correction_help,
             self._path_row(self.prepared_ob_path, self.prepared_ob_browse_btn),
+            *([self.ob_footprint_editor.widget] if self.workspace == 'processing' else []),
             self.background_enabled,
             self.background_source,
             self.background_source_help,
@@ -784,6 +1084,8 @@ class LumacamPipelineGUI:
                 category="results",
             )
         )
+        self.ob_batch_browse.on_click(lambda _: self._browse_path(self.ob_batch_map, mode='file',
+            title='Select an experiment to OB recipe map', extensions=('.json',)))
         self.beam_browse_btn.on_click(
             lambda _: self._browse_path(
                 self.beam_path,
@@ -1319,7 +1621,7 @@ class LumacamPipelineGUI:
             )
             message = (
                 f"Batch finished: {len(summary.results)} job(s), "
-                f"{summary.failed_count} failed. Status: {summary.status_path}"
+                f"{summary.failed_count} failed, {summary.incomplete_count} incomplete. Status: {summary.status_path}"
             )
             if summary.report_error:
                 message += "\n" + summary.report_error
@@ -1582,6 +1884,9 @@ class LumacamPipelineGUI:
             self.include_aggregates.value = bool(project.get("include_aggregates", False))
             self.beam_path.value = str(corrections.get("beamhistory_path", ""))
             self.reference_path.value = str(corrections.get("reference_dir", ""))
+            if self.workspace == "processing":
+                self.ob_batch_map.value = str(self.session.config.get('batch', {}).get('ob_recipe_map') or '')
+                self.ob_footprint_editor.recipe_path.value = str(corrections.get("ob_footprint_recipe") or "")
             self.prepared_ob_path.value = str(corrections.get("prepared_reference_path", "") or "")
             self.ob_integral.value = float(corrections.get("reference_beam_integral_per_minute") or
                                            (prepared_ob_integral(self.prepared_ob_path.value) if self.prepared_ob_path.value else 0) or 0)
@@ -1642,6 +1947,10 @@ class LumacamPipelineGUI:
                     f"<code>{escape(prepared_background)}</code></small>"
                 )
             if hasattr(self,"scientific_controls"): self.scientific_controls.populate(self.session.config)
+            if hasattr(self, "camera_saved_path"):
+                self.camera_saved_path.value = str(images.get("camera_hot_pixel_mask_path", "") or "")
+                self._camera_sources_changed()
+                self._refresh_camera_active_status()
             self._selected_project_config = Path(self.config_path.value).expanduser().resolve()
             message = f"Loaded {self.config_path.value}"
             if preset in LEGACY_MODE_ALIASES:
@@ -1673,6 +1982,8 @@ class LumacamPipelineGUI:
             print(message)
 
     def _sync_config(self):
+        if self.workspace == "processing" and self.session.section_config("images").get("camera_hot_pixel_mask_path"):
+            self._require_camera_alternative()
         if self.workspace == "processing":
             workflow = self.session.config.setdefault("workflow", {})
             workflow['role'] = 'processing'
@@ -1688,6 +1999,8 @@ class LumacamPipelineGUI:
                 pixel_size_um=float(self.processing_pixel_size.value) if self.processing_pixel_size.value.strip() else None,
                 unit=self.processing_unit.value)
         corrections = self.session.section_config("corrections")
+        if self.workspace == 'processing':
+            self.session.config.setdefault('batch', {})['ob_recipe_map'] = self.ob_batch_map.value.strip()
         prepared = self.prepared_ob_path.value.strip()
         prepared_mode = bool(prepared) or not self.reference_path.value.strip()
         integral = self.ob_integral.value or None
@@ -1710,6 +2023,7 @@ class LumacamPipelineGUI:
             reference_beamhistory_path=((corrections.get('reference_beamhistory_path') or self.beam_path.value)
                 if self.workspace == 'processing' and self.beam_path.value.strip() else self.beam_path.value),
             prepared_reference_path=prepared,
+            **({"ob_footprint_recipe": self.ob_footprint_editor.recipe_path.value.strip()} if self.workspace == "processing" else {}),
             reference_input_mode="prepared" if prepared_mode else "source",
             reference_beam_integral_per_minute=integral,
             file_filter=self.variant.value,

@@ -58,7 +58,9 @@ corrections or reduction. Raw TPX3 reduction belongs to measurement-control tool
    inventory, actual exits, numerical support and excluded/failed records.
    A partial output is not complete success. In both mode, pass the exact verified
    processing result to analysis, retaining its manifest identity.
-6. **Interpret and deliver.** Use the applicable report rules below. Routine
+6. **Interpret and deliver.** For scientific interpretation, follow the
+   [Gemini literature research step](#gemini-literature-research-for-scientific-interpretation)
+   before writing conclusions. Use the applicable report rules below. Routine
    execution continues through validation and reporting within the approved
    scope; no extra approval is required for each experiment. Ask for genuinely
    missing scientific choices or a material change of method. Verification does
@@ -99,6 +101,69 @@ use a named processing alternative or analysis profile for deliberate changes
 unless replacement is explicitly authorized. Keep inventories, masks and
 provenance alongside published images when sharing them with collaborators.
 
+### Verify the processing-to-analysis handoff
+
+Save the `doctor --json` field `pipeline_source` in the job record. It identifies
+the imported package path, Python source fingerprint, and Git revision and local
+changes when available. For older packages record the equivalent information and
+use the same interpreter and source checkout for validation and execution.
+
+For a combined run, match each requested experiment and variant to its batch row
+and exact published manifest, and reopen it through the manifest loader to check
+its bound files. Check the manifest status and selected, successful and failed
+source inventories, including inherited reference and background omissions. Record
+the dataset ID, exclusions and output path. Advance only the results whose verified
+scope is authorized. For a complete handoff, pass the processing receipt's path
+and SHA-256 to `visualize --input PATH --require-complete-manifest SHA256` in
+both validation and execution. Earlier packages require a manual identity check.
+A partial-publication setting permits writing a subset;
+analysis of that subset needs authorization covering the omitted inputs. Carry
+the omissions and their scientific effect into the analysis report. Pending rows,
+missing manifests or changed identities leave the affected result unverified.
+Current processing commands return exit 3 for partial output; older versions may
+return 0. Always inspect the inventories in either case.
+
+## Gemini literature research for scientific interpretation
+
+After checking the measurements, support masks and figures, use **Gemini Deep
+Research by default** when the user asks what a result means, how cells differ
+scientifically, or how a finding compares with published work. Perform the search
+before drafting conclusions. Processing/QC, numerical exports, plots and videos
+alone skip this step. Respect an explicit opt-out. Astra may also skip a new
+search if a verified comparison already answers the question or if literature
+cannot resolve it. Record the reason. An explicit request for a literature
+comparison still needs an answer or a documented access or evidence gap.
+
+1. Use the signed-in Gemini subscription app, select **Deep Research**, submit a
+   public question about the method and phenomenon, and retrieve the finished
+   report and primary-source links. Ask for contrary findings and alternative
+   explanations as well as comparable results. Keep proposal identifiers, images,
+   unpublished values and distinctive private details local. Reuse authorization
+   for the public question and included quota. If answering would require sharing
+   private material or spending extra credits, obtain scope for that first.
+   The billed API requires separate authorization. If Deep Research is unavailable,
+   record the gap and finish the supported local interpretation.
+2. Astra opens the original papers and checks the cited figure, table or methods
+   section. For each comparison, match the observable, units, calibration and
+   uncertainty. Check sample chemistry, imaging geometry and resolution, and
+   cycling state or exposure where relevant. Compare magnitudes only when their
+   scales and conditions are compatible. Otherwise explain whether a qualitative
+   comparison is justified. Keep contrary results and evidence gaps visible.
+3. In the proposal's `analysis/jobs/<run-id>/`, record the question, route,
+   outcome, report reference and verified DOI or publisher URL with the exact
+   figure, table or section. Reuse the research on resume when it still addresses
+   the question. Recheck the comparison against the current local evidence.
+4. In the report's `interpretation.json` (schema version 2), preserve existing
+   authored entries. For a supported comparison, use a `summary` entry with a
+   `heading`, the measured `observation`, the bounded `conclusion` with a short
+   paper citation and DOI or stable URL, and `evidence_ids` for the current local
+   table or figure. Distinguish the observed result, the published finding and
+   what the comparison supports. Label a proposed mechanism as a hypothesis.
+   Refresh with `python -m lumacam_pipeline report --input RESULT_OR_PROFILE`
+   (use `--output` for a combined report). Check the comparison and citation in
+   both `overview.md` and `overview.pdf`. If no comparable paper was verified,
+   state that limit and base conclusions on the measured evidence.
+
 ## Reports people can read and agents can resume
 
 Create the pipeline's actual `overview.md` and `overview.pdf` beside the relevant
@@ -136,12 +201,38 @@ Finish in chat with findings, important limitations and working result links.
 
 These are configurable defaults, not required dependencies of the pipeline:
 
-| Work | Preferred model | Effort |
+| Task | Codex model family | Requested reasoning effort |
 | --- | --- | --- |
-| Establish scientific choices and interpret results | GPT-6 Astra | High |
-| Execute existing recipes and check numerical outputs | GPT-6.1 Sol | High |
-| Inspect actual figures/images/PDF rendering | GPT-6.1 Terra | High |
-| Difficult cross-cell interpretation | GPT-6 Astra | Extra High when justified |
+| Plan scientific choices and interpret results | Astra | High |
+| Execute recipes and check numerical outputs | Sol | High |
+| Inspect rendered images, figures and PDFs | Terra | High |
+| Resolve difficult scientific interpretation | Astra | Extra High when warranted |
+
+Before assigning work, resolve the newest version **within each needed family**
+that the current client advertises at the requested effort. Compare numeric
+version components. Honor an explicit user choice. Check the native picker or
+the configured CLI catalog (`codex debug models`). When the multi-agent skill
+is installed, its `scripts/orchestrate.py models` command performs this lookup.
+Use the entry matching the role and effort (Terra High is in its higher table).
+If a named role or the parent chat is pinned to an older version, select the
+resolved model explicitly in a fresh context when supported. Distinguish the
+requested model from runtime-confirmed identity. If no match can launch, disclose
+the limitation and honor any exact-model requirement.
+
+For an authorized external plan or change review, request Claude Code's rolling
+`opus` alias at the selected review effort (High or Max). For an authorized
+Gemini subscription question, select Neon High for a focused counterexample or
+Carbon High for a difficult methodological question. Query `agy models` before a
+new handoff and choose the numerically newest listed High ID in that family.
+With the multi-agent skill installed, `scripts/orchestrate.py adviser-model
+--model neon` (or `carbon`) performs this lookup without sending a packet.
+Honor an exact user pin and record the selector, requested ID or alias, and
+serving ID when reported in the run record. Reuse completed handoffs on resume.
+If a family is unavailable, record the gap. A new family, effort, billing route
+or broader sharing scope requires a separate decision. Routine data runs use
+native Codex roles. External consultation requires authorization covering the
+provider and packet, with included quota and credit fallback disabled for Gemini.
+The separately billed Deep Research API retains its explicit service ID.
 
 Use only needed roles. The coordinator can do a small task directly. With native
 delegation, assign exact inputs, decisions, expected outputs and file ownership;

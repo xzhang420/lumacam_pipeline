@@ -133,6 +133,28 @@ def prepared_normalization(path, *, role, declaration=None, beam_enabled=None):
             dose_contract.compatible(metadata[dose_contract.FIELD],inline_basis[dose_contract.FIELD])
     else:
         validate_nominal_exposures([metadata])
+    from .ob_footprint_io import FOOTPRINT_MASKS, has_footprint, read_artifact
+    binding = metadata.get("ob_footprint")
+    if role == "reference" and (binding or has_footprint(path)):
+        if status != "verified" or not binding or not validity_path.is_file():
+            raise ContractError("PREPARED_OB_FOOTPRINT_INVALID", "A prepared footprint reference requires verified normalization and validity masks.")
+        _, maps = read_artifact(path, expected=binding)
+        with np.load(validity_path, allow_pickle=False) as states:
+            if (any(key not in states or not np.array_equal(states[key], maps[key]) for key in FOOTPRINT_MASKS)
+                    or not np.array_equal(states["valid"], maps["ob_measured"] | maps["ob_extrapolated"])
+                    or not np.array_equal(states["masked_out"], ~maps["ob_target"])
+                    or not np.array_equal(states["imputed"], maps["ob_reference_imputed"])):
+                raise ContractError("PREPARED_OB_FOOTPRINT_INVALID", "Prepared reference validity and footprint maps disagree.")
+    if role == "background" and binding:
+        from .pixel_states import read_pixel_states
+
+        if status != "verified" or not validity_path.is_file():
+            raise ContractError("PREPARED_OB_FOOTPRINT_INVALID", "Footprint BG requires verified per-pixel support.")
+        states = read_pixel_states(path, tifffile.imread(path))
+        with tifffile.TiffFile(path) as handle:
+            marker = json.loads(handle.pages[0].description or "{}").get("ob_footprint") or {}
+        if "ob_target" not in states or marker.get("identity") != binding.get("identity"):
+            raise ContractError("PREPARED_OB_FOOTPRINT_INVALID", "Footprint BG is not bound to the advertised reference.")
     completeness=metadata.get("source_inventory",{}).get("status",metadata.get("completeness","complete"))
     return {**metadata, "status": status, "completeness":completeness,"image_sha256": _sha256(path),
             "validity_sha256":validity_sha,"path": str(path),
@@ -166,7 +188,9 @@ def validate_prepared_beam_basis(metadata, *, beam_enabled, normalization_compat
 
 def reference_clipping_contract(corrections):
     """Canonical effective operation; inactive retained settings have no effect."""
-    operation={"operator":"full_image_floor_to_circular_roi_percentile","enabled":bool(corrections.get("clip_reference",False))}
+    operator = ("trusted_measured_floor_to_circular_roi_percentile" if corrections.get("ob_footprint_recipe")
+                else "full_image_floor_to_circular_roi_percentile")
+    operation={"operator":operator,"enabled":bool(corrections.get("clip_reference",False))}
     if not operation["enabled"]:
         return operation
     roi=corrections.get("reference_clip_roi") or {}
@@ -183,7 +207,7 @@ def reference_clipping_contract(corrections):
 def effective_prepared_reference_identity(metadata, clipping):
     """Bind use of an immutable prepared image to its active extra floor."""
     base=metadata.get("reference_identity") or metadata["image_sha256"]
-    if not clipping["enabled"]:
+    if metadata.get("ob_footprint") or not clipping["enabled"]:
         return base
     payload={"identity_contract":"effective-prepared-reference-clipping-v1","base_reference_identity":base,
         "image_sha256":metadata["image_sha256"],"validity_sha256":metadata.get("validity_sha256"),"reference_clipping":clipping}
@@ -220,6 +244,8 @@ def _source_records(source, config, *, beam_path=None, file_filter=None, source_
     if corrections.get("beam_enabled") is False or not corrections.get("enabled",True):
         beam_path=None
     if isinstance(source, (str, Path)) and Path(source).is_file():
+        if corrections.get("ob_footprint_recipe") and is_all_runs_sum(source):
+            raise ContractError("OB_FOOTPRINT_AGGREGATE_INPUT", "Select individual native OB acquisitions.")
         records = [{"source_path": str(Path(source).resolve()),
                     "nominal_effective_exposure_s": corrections.get("nominal_exposure_seconds"),
                     "windows": []}]
@@ -231,7 +257,9 @@ def _source_records(source, config, *, beam_path=None, file_filter=None, source_
     bh = module.load_beamhistory(beam_path, scientific_policy="v3", source_timezone=options["beam_timezone"],
         dst_folds=config.get("timing",{}).get("beam_folds")) if beam_path else None
     records = []
+    footprint_reference = source_role == "reference" and bool(corrections.get("ob_footprint_recipe"))
     for run in layout["runs"]:
+        manifest = module.load_exposure_manifest(run.get("metadata_dir")) if footprint_reference else None
         paths = module._run_image_paths(run, file_filter=file_filter, include_missing=True)
         _, groups = module._exposure_groups_for_images(run, len(paths), int(corrections.get("n_tpx_per_image",30)),
             tpx_time=float(corrections.get("tpx_time",2)),scientific_policy="v3", acquisition_timezone=options["acquisition_timezone"],
@@ -242,11 +270,21 @@ def _source_records(source, config, *, beam_path=None, file_filter=None, source_
                        if windows else corrections.get("nominal_exposure_seconds"))
             record = {"source_path": str(Path(source_path).resolve()),'source_read_path':str(Path(source_path).absolute()), "nominal_effective_exposure_s":nominal, "windows": windows,
                       "nominal_exposure_source": windows[0].get("nominal_exposure_source", "unknown_acquisition_nominal_origin") if windows else "explicit_config"}
+            if footprint_reference and run.get("metadata_dir"):
+                group = Path(run["metadata_dir"]).resolve()
+                if group.is_dir():
+                    record["acquisition_group"] = str(group)
+            if footprint_reference and windows and Path(str(source_path) + ".count_windows.json").is_file():
+                record["count_window_identity"] = validate_count_window_identity(source_path, windows)
+                if manifest and all(isinstance(manifest.get(key), str) and manifest[key].strip()
+                                    for key in ("proposal", "experiment", "run")):
+                    record["verified_manifest_run"] = [manifest[key] for key in ("proposal", "experiment", "run")]
             if bh is not None:
                 if not windows:
                     raise ContractError("EXPOSURE_WINDOWS_REQUIRED", f"No timing metadata with count-contributing windows for {source_path}.")
-                record["count_window_identity"] = module._planned_count_identity(source_path,windows,
-                    legacy_attestation=options["count_window_attestation"],source_role=source_role)
+                if "count_window_identity" not in record:
+                    record["count_window_identity"] = module._planned_count_identity(source_path,windows,
+                        legacy_attestation=options["count_window_attestation"],source_role=source_role)
                 record["beam_metrics"] = integrate_windows(bh,windows,max_interval_seconds=options["beam_max_interval_seconds"],
                     gap_policy=options["beam_gap_policy"], gap_hold_seconds=options.get('beam_gap_hold_seconds'))
                 module._bind_beam_gap_audit(record['beam_metrics'], source_path, windows,
@@ -281,6 +319,19 @@ def validate_processing_correction_inputs(config, dataset, products):
     reference = reference if active and reference_enabled is not False else None
     if active and reference_enabled is True and not reference:
         raise ContractError("REFERENCE_REQUIRED", "Reference correction is enabled; select its source or prepared file.")
+    from .ob_footprint_io import plan_reference, recipe_inputs, validate_binding
+    footprint_recipe = corrections.get("ob_footprint_recipe")
+    if footprint_recipe and not reference:
+        raise ContractError("OB_FOOTPRINT_REFERENCE_REQUIRED", "Selected footprint recipe requires an enabled raw or prepared OB reference.")
+    if footprint_recipe and config.get("images", {}).get("camera_hot_pixel_mask_path"):
+        from .preflight import validate_camera_hot_pixel_scope
+
+        camera = validate_camera_hot_pixel_scope(config, dataset=dataset, products=products)
+        recipe, _ = recipe_inputs(footprint_recipe)
+        defects = camera[0]
+        if defects.shape != recipe.grid_shape or np.any(defects & ~recipe.exclusions):
+            raise ContractError("OB_FOOTPRINT_DETECTOR_EXCLUSION_REQUIRED",
+                                "Include the approved detector-wide bad pixels in the native footprint recipe exclusion mask.")
     sample = _source_records(processing_layout(dataset,products),config,beam_path=beam)
     clipping=reference_clipping_contract(corrections if reference else {})
     evidence = {"sample_records":sample,"reference_records":[],"background_records":[],"reference_clipping":clipping}
@@ -293,6 +344,10 @@ def validate_processing_correction_inputs(config, dataset, products):
     if reference:
         if uses_prepared_ob(corrections):
             prepared = prepared_normalization(reference,role="reference",declaration=corrections.get("prepared_reference_metadata"),beam_enabled=bool(beam))
+            if bool(footprint_recipe) != bool(prepared.get("ob_footprint")):
+                raise ContractError("PREPARED_OB_FOOTPRINT_INVALID", "The active recipe and prepared reference must both declare the same footprint operation.")
+            if footprint_recipe:
+                validate_binding(reference, prepared["ob_footprint"], config)
             if beam:
                 _validate_active_gap_recipe(prepared, options)
             evidence["prepared_reference"] = prepared
@@ -321,8 +376,17 @@ def validate_processing_correction_inputs(config, dataset, products):
                     raise ContractError("REFERENCE_BEAM_BASIS_CONFLICT", "Override conflicts with the computed raw reference normalization.")
                 evidence["reference_beam_integral_per_minute"] = computed
         evidence["reference_records"] = reference_records
-        evidence["reference_identity"]=(effective_prepared_reference_identity(prepared,clipping)
-            if uses_prepared_ob(corrections) else reference_preparation_identity(config,reference_records))
+        if uses_prepared_ob(corrections):
+            evidence["reference_identity"] = effective_prepared_reference_identity(prepared, clipping)
+        elif footprint_recipe:
+            plan = plan_reference(config, reference,
+                beam_path=(corrections.get("reference_beamhistory_path") or beam) if beam else None,
+                target_dose=evidence.get("reference_beam_integral_per_minute"),
+                file_filter=corrections.get("file_filter") or config.get("project", {}).get("variant") or None,
+                primary_records=reference_records)
+            evidence["reference_identity"] = plan.identity
+        else:
+            evidence["reference_identity"] = reference_preparation_identity(config, reference_records)
         compared.extend(reference_records)
     elif beam:
         level = corrections.get("reference_beam_integral_per_minute")
@@ -374,7 +438,11 @@ def validate_processing_correction_inputs(config, dataset, products):
                     raise ContractError("NORMALIZATION_IDENTITY_MISMATCH","Prepared BG and sample use different effective reference clipping operations. Rebuild explicitly in the selected basis.")
                 if recorded_clipping is None and uses_prepared_ob(corrections) and not compatibility:
                     raise ContractError("NORMALIZATION_IDENTITY_REQUIRED","Prepared BG lacks its effective reference clipping operation; declare verified legacy compatibility or prepare it in the selected basis.")
-            if reference and not compatibility:
+            if footprint_recipe and not prepared.get("ob_footprint"):
+                raise ContractError("NORMALIZATION_IDENTITY_REQUIRED", "A footprint reference requires a separately verified background in the same footprint basis.")
+            if not footprint_recipe and prepared.get("ob_footprint"):
+                raise ContractError("NORMALIZATION_IDENTITY_MISMATCH", "The prepared footprint background requires the matching reference recipe.")
+            if reference and (footprint_recipe or not compatibility):
                 if not prepared.get("reference_identity"):
                     raise ContractError("NORMALIZATION_IDENTITY_REQUIRED","Prepared BG must identify its reference preparation or carry an explicit legacy compatibility attestation.")
                 if prepared["reference_identity"] != evidence["reference_identity"]:
@@ -395,8 +463,22 @@ def output_quantity(config, reference_enabled, beam_enabled):
     corrections = config.get("corrections", {})
     declared = corrections.get("quantity_kind", "unknown")
     if declared=="unknown": declared=config.get("images",{}).get("quantity_kind",config.get("input",{}).get("quantity_kind","unknown"))
+    if declared == "calibrated_thickness":
+        unit = str(corrections.get("unit") or "").strip()
+        if unit and unit not in {"um", "µm", "μm"}:
+            raise ContractError("CALIBRATION_UNIT_CONFLICT", "Equivalent thickness requires micrometre units.")
+        if not reference_enabled:
+            raise ContractError("REFERENCE_CALIBRATION_REQUIRED", "Processing reconstructed images into thickness requires a reference. Open already calibrated images directly in analysis.")
     if reference_enabled:
         kind = "calibrated_thickness" if declared == "calibrated_thickness" else "reference_ratio"
+        if kind == "calibrated_thickness":
+            value = corrections.get("reference_thickness_um")
+            origin = getattr(config, "origins", {}).get("corrections.reference_thickness_um", "")
+            if (isinstance(value, bool) or not isinstance(value, (int, float)) or
+                    not math.isfinite(value) or value <= 0 or origin.startswith(("builtin_", "legacy_default"))):
+                raise ContractError("REFERENCE_CALIBRATION_REQUIRED", "Declare the known positive reference thickness in µm.")
+        if kind == "reference_ratio" and corrections.get("unit") not in (None, "", "1"):
+            raise ContractError("REFERENCE_UNIT_CONFLICT", "Reference-ratio output is dimensionless (unit 1).")
         return {"kind":kind,"unit": corrections.get("unit") or ("um" if kind=="calibrated_thickness" else "1")}
     if beam_enabled:
         return {"kind":"normalized_counts","unit":dose_contract.UNIT}
@@ -413,7 +495,9 @@ def input_content_records(paths):
         if not path.is_file():
             continue
         records.append({'role':role,'path':str(path),'sha256':_sha256(path)})
-        for suffix,label in (('.validity.npz','mask'),('.normalization.json','normalization_metadata')):
+        for suffix,label in (('.validity.npz','mask'),('.normalization.json','normalization_metadata'),
+                             ('.footprint.json','ob_footprint_metadata'),('.footprint.npz','ob_footprint_maps'),
+                             ('.footprint.png','ob_footprint_qc')):
             sidecar=Path(str(path)+suffix)
             if sidecar.is_file():
                 records.append({'role':label,'path':str(sidecar),'sha256':_sha256(sidecar)})

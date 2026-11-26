@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "mode": "measured",
+  "grid_shape": [16, 16],
+  "registration_evidence": "Synthetic native grid shared by the generated sample and reference.",
+  "primary": {
+    "acquisition_id": "exp001_OB",
+    "circle": {"x": 6, "y": 7, "radius": 6},
+    "guard_px": 1,
+    "filter_radius_px": 0,
+    "edge_evidence": "This synthetic mask excludes one pixel at the declared foil edge."
+  },
+  "target": {"circle": {"x": 9, "y": 7, "radius": 5}}
+}

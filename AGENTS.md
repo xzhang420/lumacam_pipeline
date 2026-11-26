@@ -1,5 +1,9 @@
 # Portable agent entry point
 
+For ex situ sample comparisons and resolution-target requests, follow [the ex situ recipe](docs/exsitu-analysis.md). Validate the selected images, count statistic, scale and cohort, then deliver the overview, numerical tables and any withheld fits.
+
+For a reference foil that covers part of the sample, use the [Partial OB coverage guide](docs/ob-coverage.md). Report the area supported by measured reference pixels and identify any exploratory extension.
+
 Read [README.md](README.md), then the matching recipe in [docs/runbook.md](docs/runbook.md). Use [docs/glossary.md](docs/glossary.md) for scientific terms and [docs/compatibility.md](docs/compatibility.md) before reopening unversioned settings. These bundled files are sufficient; no private skills, previous conversation, account or external AI service is required.
 
 For requests to run LumaCam/NCI data, automatically follow

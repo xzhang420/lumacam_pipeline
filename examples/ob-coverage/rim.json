@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "mode": "rim",
+  "grid_shape": [
+    242,
+    258
+  ],
+  "registration_evidence": "All arrays use unchanged native detector columns and rows.",
+  "primary": {
+    "acquisition_id": "first",
+    "circle": {
+      "x": 124.0,
+      "y": 115.0,
+      "radius": 86.0
+    },
+    "guard_px": 1.0,
+    "filter_radius_px": 0.0,
+    "edge_evidence": "Synthetic point samples with a one-pixel guard.",
+    "basis_id": "same foil response on the same dose and detector scale"
+  },
+  "target": {
+    "circle": {
+      "x": 130.0,
+      "y": 117.0,
+      "radius": 114.0
+    }
+  },
+  "continuous_illumination_evidence": "One illuminated synthetic detector segment.",
+  "rim": {
+    "sectors": 8,
+    "distance_edges_px": [
+      22.0
+    ],
+    "block_y": 1,
+    "block_x": 1,
+    "buffer_px": 1,
+    "donor_width_px": 10.0,
+    "min_donor_blocks": 30,
+    "min_validation_blocks": 20,
+    "min_validation_fraction": 0.6,
+    "min_donor_mean": 5.0,
+    "max_donor_cv": 0.06,
+    "max_abs_bias": 0.025,
+    "max_tail_error": 0.095,
+    "max_directional_residual": 0.045,
+    "confidence": 0.95,
+    "resamples": 650,
+    "seed": 72,
+    "edge_and_additive_evidence": "A conservative synthetic guard and zero additive response."
+  }
+}

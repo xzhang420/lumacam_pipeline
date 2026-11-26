@@ -38,7 +38,6 @@ COMMON = {
         "reference_beamhistory_path": "",
         "reference_bin_y": 2,
         "reference_bin_x": 2,
-        "reference_thickness_um": 1.0,
         "file_filter": "3to1000",
         "tpx_time": 2,
         "n_tpx_per_image": 30,

@@ -342,9 +342,12 @@ def correction_factor(beam_level, reference_level, duration, nominal_duration):
     return value if math.isfinite(value) and value > 0 else math.nan
 
 
-def correct_array(image, factor, *, reference=None, reference_thickness=1.0, reference_imputed=None, source_states=None):
+def correct_array(image, factor, *, reference=None, reference_thickness=1.0, reference_imputed=None,
+                  source_states=None, reference_footprint=None, reference_first_measured=None,
+                  reference_first_imputed=None):
     from .reducers import pixel_support
     from .pixel_states import state_details
+    from .ob_support import combine_ob_footprint, first_control, ob_masks, target_area
     image = np.asarray(image, dtype=float)
     valid, imputed, masked, invalid = pixel_support(image, source_states)
     reasons = {"SOURCE_NONFINITE": ~np.isfinite(image)}
@@ -362,6 +365,19 @@ def correct_array(image, factor, *, reference=None, reference_thickness=1.0, ref
     result = np.full(image.shape, np.nan)
     if usable_factor:
         np.divide(image, float(factor), out=result, where=valid)
+    source_masks = ob_masks(source_states, image.shape)
+    reference_masks = ob_masks(reference_footprint, image.shape)
+    if reference_masks is not None and reference is None:
+        raise ContractError("OB_FOOTPRINT_SUPPORT_INVALID", "Footprint support requires its calibrated denominator.")
+    if source_masks is not None or reference_masks is not None:
+        first = result.copy()
+        first_imputation = imputed.copy()
+        if source_masks is not None:
+            control, source_imputation = first_control(image, source_states, source_masks)
+            first = np.where(~masked & usable_factor, control, np.nan)
+            if usable_factor:
+                first /= float(factor)
+            first_imputation = np.array(source_imputation, dtype=bool, copy=True)
     if reference is not None:
         ref = np.asarray(reference, dtype=float)
         if ref.shape != image.shape:
@@ -370,8 +386,30 @@ def correct_array(image, factor, *, reference=None, reference_thickness=1.0, ref
         bad_ref = ~np.isfinite(ref) | (ref <= 0)
         reasons["REFERENCE_INVALID"] = bad_ref
         valid &= ~bad_ref
+        if reference_masks is not None:
+            valid &= reference_masks["ob_measured"] | reference_masks["ob_extrapolated"]
         np.divide(result, ref, out=result, where=valid)
         result *= reference_thickness
+        if source_masks is not None or reference_masks is not None:
+            first_ref = ref
+            first_supported = np.isfinite(first) & ~masked
+            if reference_masks is not None:
+                if reference_first_measured is None and np.any(reference_masks["ob_measured"] & ~reference_masks["ob_first_measured"]):
+                    raise ContractError("OB_FOOTPRINT_SUPPORT_INVALID", "A measured union requires the independent first-reference denominator.")
+                if reference_first_measured is not None:
+                    first_ref = np.asarray(reference_first_measured, dtype=float)
+                    if first_ref.shape != image.shape:
+                        raise ContractError("OB_FOOTPRINT_SUPPORT_INVALID", "The first-reference denominator must match the image.")
+                first_supported &= reference_masks["ob_first_measured"]
+            first_supported &= np.isfinite(first_ref) & (first_ref > 0)
+            first = np.divide(first, first_ref, out=np.full(image.shape, np.nan), where=first_supported)
+            first *= reference_thickness
+            first_floor = reference_imputed if reference_first_imputed is None else reference_first_imputed
+            if first_floor is not None:
+                first_floor = np.asarray(first_floor, dtype=bool)
+                if first_floor.shape != image.shape:
+                    raise ContractError("REFERENCE_STATE_INVALID", "First-reference imputation must match the sample shape.")
+                first_imputation |= first_floor
         if reference_imputed is not None:
             reference_imputed = np.asarray(reference_imputed, dtype=bool)
             if reference_imputed.shape != image.shape:
@@ -381,6 +419,14 @@ def correct_array(image, factor, *, reference=None, reference_thickness=1.0, ref
     overflow = valid & ~np.isfinite(result)
     reasons["CORRECTION_NONFINITE"] = overflow
     valid &= ~overflow
+    support = combine_ob_footprint(source_states, reference_masks, valid=valid)
+    if support:
+        valid &= support["ob_measured"] | support["ob_extrapolated"]
+        first_valid = np.isfinite(first) & support["ob_target"]
+        support.update(ob_first_measured=first_valid, ob_first_measured_values=np.where(first_valid, first, np.nan),
+                       ob_first_imputed=first_imputation & first_valid)
+        details.update(support)
+        reasons.update({name.removeprefix("reason_"): value for name, value in support.items() if name.startswith("reason_")})
     result[~valid] = np.nan
     return {"image": result, "valid_mask": valid, "imputed_mask": imputed & valid,
             "masked_out_mask": masked, "pixel_state_details": details,

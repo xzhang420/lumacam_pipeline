@@ -26,19 +26,46 @@ def copy_average(source, analysis_root, experiment, variant, analysis_name=""):
     """Publish an exact copy; reruns refresh the same experiment/variant entry."""
     source = Path(source)
     from .dose_normalization import image_basis
+    from .pixel_states import image_beam_evidence
+    from .handover import file_digest
     target = validate_collection_basis(image_basis(source),analysis_root,experiment,variant,analysis_name)
-    if target.is_file() and filecmp.cmp(source, target, shallow=False):
+    evidence = image_beam_evidence(source)
+    identical = target.is_file() and filecmp.cmp(source, target, shallow=False)
+    target_evidence = image_beam_evidence(target) if target.is_file() else {}
+    if (evidence.get("ob_footprint") or target_evidence.get("ob_footprint")) and target.is_file() and not identical:
+        raise FileExistsError(f"A different footprint comparison copy already exists: {target}")
+    if evidence.get("ob_footprint"):
+        sidecar = Path(str(source) + ".validity.npz")
+        saved_sidecar = Path(str(target) + ".validity.npz")
+        expected = evidence.get("validity_sha256")
+        if not expected or not sidecar.is_file() or file_digest(sidecar) != expected:
+            raise ValueError("Footprint average requires its verified validity sidecar.")
+        if saved_sidecar.exists():
+            if file_digest(saved_sidecar) != expected:
+                raise FileExistsError(f"A different footprint validity sidecar already exists: {saved_sidecar}")
+        else:
+            _copy_atomically(sidecar, saved_sidecar, expected_digest=expected)
+    if not identical:
+        _copy_atomically(source, target)
+    return target
+
+
+def _copy_atomically(source, target, *, expected_digest=None):
+    if source == target:
         return target
     target.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(prefix=".average_", dir=target.parent)
     os.close(descriptor)
     try:
         shutil.copy2(source, temporary)
+        if expected_digest:
+            from .handover import file_digest
+            if file_digest(temporary) != expected_digest:
+                raise ValueError("Footprint validity sidecar changed during collection.")
         os.replace(temporary, target)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
-    return target
 
 
 def validate_collection_basis(basis, analysis_root, experiment, variant, analysis_name=""):

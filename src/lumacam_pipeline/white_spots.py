@@ -44,6 +44,9 @@ def filter_settings(config):
 def effective_image_settings(config):
     """Do not invalidate older results/resume records when the filter is off."""
     values = {key: value for key, value in config.items() if key not in DEFAULTS}
+    if not config.get('camera_hot_pixel_mask_path'):
+        values.pop('camera_hot_pixel_mask_path', None)
+        values.pop('camera_hot_pixel_mask_sha256', None)
     if config.get("white_spot_enabled", False):
         settings = filter_settings(config)
         values.update(white_spot_enabled=True, white_spot_size=settings["filter_size"],
@@ -113,3 +116,33 @@ def remove_white_spots(image, *, filter_size=3, method="mad", threshold=8.0):
              "threshold_min": float(cutoff[valid].min()) if valid_count else None,
              "threshold_max": float(cutoff[valid].max()) if valid_count else None}
     return array, mask, stats
+
+
+def filter_footprint_frame(image, state, **settings):
+    """Filter each OB evidence class without importing values from another."""
+    from .ob_support import ob_masks, first_control, footprint_state, target_area
+    from .reducers import pixel_support
+
+    footprint = ob_masks(state, np.shape(image))
+    if footprint is None:
+        filtered, changed, stats = remove_white_spots(image, **settings)
+        return filtered, changed, stats, {}
+    eligible, _, masked, _ = pixel_support(image, state)
+    measured = footprint["ob_measured"] & eligible
+    estimated = footprint["ob_extrapolated"] & eligible
+    values = np.full(np.shape(image), np.nan, np.float32)
+    changed = np.zeros(np.shape(image), bool)
+    by_class = {}
+    for name, support in (("measured", measured), ("extrapolated", estimated)):
+        filtered, replaced, diagnostics = remove_white_spots(np.where(support, image, np.nan), **settings)
+        values[support] = filtered[support]
+        changed |= replaced
+        by_class[name] = diagnostics
+    first, first_imputed = first_control(image, state, footprint)
+    first, first_changed, by_class["first_measured"] = remove_white_spots(np.where(masked, np.nan, first), **settings)
+    details = footprint_state(target_area(state, footprint), first, first_imputed | first_changed, measured, estimated,
+                              externally_checked=footprint['ob_externally_checked'])
+    stats = {"total_pixels": values.size, "finite_pixels": int(eligible.sum()),
+             "replaced_pixels": int(changed.sum()), "replaced_fraction": int(changed.sum()) / max(1, int(eligible.sum())),
+             "ob_support_classes": by_class}
+    return values, changed, stats, details

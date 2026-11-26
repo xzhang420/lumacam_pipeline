@@ -10,8 +10,10 @@ from .config import save_config
 from .handover import atomic_json, file_digest, load_processed_images, publish_processed_dataset, read_pixel_states,dependency_path
 from .image_io import read_image
 from .section import PipelineSession
-from .white_spots import remove_white_spots, filter_settings
+from .white_spots import filter_footprint_frame, filter_settings
 from .reducers import pixel_support
+from .ob_support import combine_ob_footprint, subtract_ob_first_measured
+from .pixel_states import image_beam_evidence
 
 
 def derive_background_variant(source, background, output, *, experiment, variant,
@@ -34,6 +36,18 @@ def derive_background_variant(source, background, output, *, experiment, variant
     quantity=deepcopy(dataset.get('quantity') or {'kind':'unknown','unit':dataset.get('unit','')})
     from . import dose_normalization as dose_contract
     inherited_basis=deepcopy(dataset.get('normalization_basis') or {})
+    footprint = inherited_basis.get('ob_footprint')
+    background_footprint = image_beam_evidence(background).get('ob_footprint')
+    if footprint or background_footprint:
+        from .prepared_inputs import prepared_normalization
+        prepared_binding = prepared_normalization(background, role='background').get('ob_footprint') or {}
+        if not strict_contract or not footprint or not background_footprint or not all(
+                footprint.get(key) and footprint[key] == prepared_binding.get(key)
+                for key in ('identity', 'image_sha256', 'maps_sha256')):
+            raise ValueError('OB_FOOTPRINT_BACKGROUND_MISMATCH: derive in v3 with a background prepared on the same verified footprint.')
+        from .ob_footprint_io import read_artifact
+        reference_path = dataset['root'] / 'processing' / Path(footprint['artifact']).name
+        read_artifact(reference_path, expected=footprint)
     advertised_background=dose_contract.image_basis(background)
     own_dose=dose_contract.FIELD in inherited_basis or dose_contract.FIELD in advertised_background
     if own_dose:
@@ -95,9 +109,14 @@ def derive_background_variant(source, background, output, *, experiment, variant
                 values = np.full_like(values, np.nan)
                 invalid[:] = True
                 row['quality_flag'] = 'all_zero_input_retained_as_invalid_legacy_policy'
+        support=combine_ob_footprint(state,bg_state,valid=~(invalid | masked) & np.isfinite(values))
+        if support:
+            support.update(subtract_ob_first_measured(image,state,bg,bg_state,support,clip_negatives=clip_negatives))
+            state.update(support)
         if selected['enabled']:
-            values, mask, stats = remove_white_spots(values, filter_size=selected['filter_size'],
-                                                   method=selected['method'], threshold=selected['threshold'])
+            values, mask, stats, filtered_support = filter_footprint_frame(values, state, filter_size=selected['filter_size'],
+                                                                          method=selected['method'], threshold=selected['threshold'])
+            state.update(filtered_support)
             row.update(stats)
             # Retain the exact changed coordinates for review and reproducibility.
             row['replaced_yx'] = np.argwhere(mask).tolist()
@@ -151,7 +170,7 @@ def derive_background_variant(source, background, output, *, experiment, variant
                                zip(dataset.get('source_groups',[[]]*len(arrays)),dataset['paths'],dataset['records'])],
                            'image_contributor_counts':counts,'image_quantity':quantity,'source_inventory':inventory,
                            'source_dependencies':inherited,'source_content_records':used,'provenance_proposal_root':dataset.get('proposal_root') or dataset['root'],
-                           'normalization_basis':inherited_basis if own_dose else {'source':dataset.get('normalization_basis',{}),'prepared_background_basis':background_basis},
+                           'normalization_basis':inherited_basis if own_dose or footprint else {'source':dataset.get('normalization_basis',{}),'prepared_background_basis':background_basis},
                            'source_tiff_count':dataset.get('source_image_count',len(inventory['selected_sources'])),
                            'nci_calibrated':quantity.get('kind')=='calibrated_thickness'}.items():
             session.artifacts.put(key, value, 'derivation')
@@ -174,6 +193,14 @@ def derive_background_variant(source, background, output, *, experiment, variant
             'total_replaced_pixels': sum(row['replaced_pixels'] for row in rows)})
         required={'derivation':'processing/derivation.json','prepared_background':'processing/background.tiff'}
         if background_sidecar.is_file():required['prepared_background_support']='processing/background.tiff.validity.npz'
+        if footprint:
+            reference_copy = stage / 'processing' / reference_path.name
+            for role, suffix in (('ob_footprint_reference', ''), ('ob_footprint_metadata', '.footprint.json'),
+                                 ('ob_footprint_maps', '.footprint.npz')):
+                target = Path(str(reference_copy) + suffix)
+                shutil.copy2(str(reference_path) + suffix, target)
+                required[role] = str(target.relative_to(stage))
+            read_artifact(reference_copy, expected=footprint)
         session.artifacts.put('processing_required_provenance',required,'derivation')
         publish_processed_dataset(session)
         if output.exists(): raise FileExistsError(output)

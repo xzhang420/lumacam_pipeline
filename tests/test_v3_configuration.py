@@ -144,11 +144,20 @@ class ConfigurationV3Tests(unittest.TestCase):
     def test_process_and_batch_validate_only_cli_are_read_only(self):
         path=self.root/'config.ini'; initialize_config(path,'exsitu',values=self.values())
         before=snapshot(self.root)
-        for command in (['process','--sections','project','images','--validate-only'],
-                        ['process-batch','--experiments',self.images.name,'--sections','images','--validate-only']):
+        # A plain image directory supports a single processing session. Batch
+        # execution requires a proposal layout even if the frame decodes.
+        cases = [(['process','--sections','project','images','--validate-only'], 0),
+                 (['process-batch','--experiments',self.images.name,'--sections','images','--validate-only'], 1),
+                 (['process-batch','--experiments',self.images.name,'--sections','images'], 1)]
+        for command, expected in cases:
             with redirect_stdout(io.StringIO()) as output:
                 status=main(['--config',str(path),*command])
-            self.assertEqual(status,0,output.getvalue()); self.assertTrue(json.loads(output.getvalue())['read_only'])
+            report = json.loads(output.getvalue())
+            self.assertEqual(status, expected, report)
+            self.assertTrue(report['read_only'])
+            self.assertEqual(report['valid'], expected == 0)
+            if expected:
+                self.assertIn('No supported LumaCam proposal layout', report['issues'][-1]['message'])
             self.assertEqual(snapshot(self.root),before)
 
     def test_ec_readiness_validates_time_origin_without_writes(self):

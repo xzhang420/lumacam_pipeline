@@ -76,6 +76,7 @@ class SynchronizationSection(PipelineSection):
         "echem_times",
         "echem_potential",
     )
+    optional_inputs = ("image_metrics_table",)
     produces = ("synchronized_table",)
 
     def run(self, session, config):
@@ -92,6 +93,11 @@ class SynchronizationSection(PipelineSection):
             session.artifacts.require('echem_times'), values,
             tolerance_seconds=config.get('tolerance_seconds', 30),
             direction=str(config.get('direction', 'nearest')), strict_time=revised)
+        metrics = session.artifacts.get("image_metrics_table")
+        if metrics is not None and "ob_support_policy" in metrics:
+            support = metrics.set_index("frame").filter(regex=r"^ob_")
+            for name in support:
+                table[name] = table["image_index"].map(support[name])
         table.attrs['matching'] = {'method':'nearest point time', 'exposure_averaged':False,
             'tolerance_seconds':float(config.get('tolerance_seconds', 30)), 'allow_extrapolation':False}
         matched = int(table['echem_time'].notna().sum())

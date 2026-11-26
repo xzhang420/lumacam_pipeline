@@ -8,6 +8,7 @@ import numpy as np
 
 from .reducers import pixel_support
 from .time_contract import ContractError
+from .ob_support import OB_DETAILS, ob_masks, combine_ob_footprint, subtract_ob_first_measured
 
 
 def read_pixel_states(path, image, *, return_content_records=False):
@@ -18,6 +19,7 @@ def read_pixel_states(path, image, *, return_content_records=False):
     sidecar = Path(str(path) + '.validity.npz')
     records=[]
     evidence = image_beam_evidence(path)
+    footprint = evidence.get("ob_footprint")
     audits=evidence.get('beam_gap_audits') or ([evidence['beam_gap_audit']] if evidence.get('beam_gap_audit') else [])
     for audit in audits:
         if audit.get('policy')=='bounded_hold':
@@ -25,8 +27,10 @@ def read_pixel_states(path, image, *, return_content_records=False):
             basis=evidence.get('normalization_basis') or {}
             validate_bounded_audit(audit,audit.get('exposure_windows',[]),dose=audit.get('total_beam_integral'),
                 expected=basis.get('beam_gap_contract'))
-    if (evidence.get('validity_required') or audits) and not sidecar.is_file():
-        raise ContractError('SOURCE_STATE_REQUIRED', 'Beam-disruption output requires its validity sidecar.', source=str(path))
+    if (evidence.get('validity_required') or audits or footprint) and not sidecar.is_file():
+        raise ContractError('SOURCE_STATE_REQUIRED', 'Image scientific evidence requires its validity sidecar.', source=str(path))
+    if footprint and not evidence.get('validity_sha256'):
+        raise ContractError('OB_FOOTPRINT_SUPPORT_INVALID', 'Footprint output requires an image-bound validity digest.', source=str(path))
     if sidecar.is_file():
         content=sidecar.read_bytes()
         if evidence.get('validity_sha256') and hashlib.sha256(content).hexdigest()!=evidence['validity_sha256']:
@@ -35,6 +39,9 @@ def read_pixel_states(path, image, *, return_content_records=False):
         try:
             with np.load(io.BytesIO(content), allow_pickle=False) as saved:
                 for name in saved.files:
+                    if name in OB_DETAILS:
+                        state[name] = np.array(saved[name], copy=True)
+                        continue
                     if name in {'valid', 'invalid', 'imputed', 'masked_out', 'incomplete_area_support', 'spatial_area_fraction'} or name.startswith(('reason_', 'imputed_')) and name != 'imputed_count':
                         values = np.array(saved[name], copy=True)
                         if values.shape != shape or (name != 'spatial_area_fraction' and values.dtype != np.dtype(bool)):
@@ -45,6 +52,7 @@ def read_pixel_states(path, image, *, return_content_records=False):
             raise ContractError('SOURCE_STATE_INVALID','Source validity companion cannot be decoded.',source=str(path)) from exc
         if 'valid' in state:
             state['invalid'] |= ~state.pop('valid') & ~state['masked_out']
+    validate_saved_footprint(state, shape, footprint)
     if evidence.get('beam_disruption'):
         audit=evidence.get('beam_gap_audit') or {}
         audits=evidence.get('beam_gap_audits') or [audit]
@@ -55,10 +63,33 @@ def read_pixel_states(path, image, *, return_content_records=False):
     return (state,records) if return_content_records else state
 
 
+def validate_saved_footprint(state, shape, evidence):
+    """Check that saved validity masks and OB evidence travel together."""
+    masks = ob_masks(state, shape, saved=True)
+    if bool(evidence) != (masks is not None):
+        raise ContractError('OB_FOOTPRINT_SUPPORT_INVALID', 'The footprint declaration and support arrays must accompany each other.')
+    if masks is not None:
+        for reason, name in (('reason_OB_EXTRAPOLATED', 'ob_extrapolated'), ('reason_OB_UNSUPPORTED', 'ob_unsupported')):
+            if not np.array_equal(np.asarray(state.get(reason, np.zeros(shape, bool))), masks[name]):
+                raise ContractError('OB_FOOTPRINT_SUPPORT_INVALID', f'{reason} disagrees with its support mask.')
+
+
+def frame_footprint_evidence(members, *, fallback=None):
+    """Keep the reference evidence through a temporal merge or an average."""
+    records = []
+    for member in members:
+        item = member.get("ob_footprint")
+        if item and item not in records:
+            records.append(item)
+    if not records:
+        return fallback
+    return records[0] if len(records) == 1 else {"contributors": records}
+
+
 def state_details(state):
     """Masks and area metadata beyond the three primary state classes."""
     return {key: np.array(value, copy=True) for key, value in (state.items() if isinstance(state,dict) else [])
-            if key.startswith(('reason_', 'imputed_')) or key in {'spatial_area_fraction', 'incomplete_area_support'}}
+            if key.startswith(('reason_', 'imputed_')) or key in OB_DETAILS or key in {'spatial_area_fraction', 'incomplete_area_support'}}
 
 
 def result_pixel_states(result):

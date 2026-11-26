@@ -5,6 +5,7 @@ from html import escape
 import json
 from pathlib import Path
 
+from .exsitu_gui import ExsituGUI
 from .modes import MODE_OPTIONS, visible_sections
 from .path_browser import InlinePathBrowser
 from .visualization import open_visualization, load_visualization_settings, save_visualization_settings
@@ -173,7 +174,9 @@ class VisualizationGUI:
             get_config_path=lambda:self.config_path.value,reload_config=self._reload_migrated_config,
             preflight=self._scientific_preflight,
             get_save_destination=lambda:Path(self.session.artifacts.require('results_dir'))/'settings.ini' if self.session else self.config_path.value)
-        self.panels = [("Dataset and profile", project, None), ("Preview and appearance", appearance, None),
+        self.exsitu = ExsituGUI(w)
+        self.panels = [("Dataset and profile", project, None), ("Ex situ sample analysis", self.exsitu.widget, "exsitu"),
+                       ("Preview and appearance", appearance, None),
                        ("Thickness / ROI measurements", measurements, None), ("Plating inhomogeneity", pattern, "nci"),
                        ("Time window / zoom", windows, None),
                        ("Figures and videos", exports, None), ("CSV exports", csv, None),
@@ -468,14 +471,15 @@ class VisualizationGUI:
         try:
             import matplotlib.pyplot as plt
             from .visualization import _draw_frame, _limits
+            from .sections.outputs import _ob_display
             self._sync()
-            images = self.session.artifacts.require("image_stack")
             index = self.frame.value
             config = self.session.section_config("image_plot")
+            images, label = _ob_display(self.session, self.session.artifacts.get("image_unit") or "Image intensity")
             figure, axis = plt.subplots(subplot_kw={"projection": "3d"} if config.get("render_3d", False) else {})
             try:
                 artist = _draw_frame(axis, images[index], self.session, config, index, _limits(images, config))
-                figure.colorbar(artist, ax=axis, label=self.session.artifacts.get("image_unit") or "Image intensity")
+                figure.colorbar(artist, ax=axis, label=label)
                 with self.output:
                     self.output.clear_output(wait=True)
                     self.display(figure)
@@ -488,15 +492,22 @@ class VisualizationGUI:
         try:
             import numpy as np
             import matplotlib.pyplot as plt
+            from .sections.outputs import _ob_display
             self._sync()
-            image = self.session.artifacts.require("image_stack")[self.frame.value]
+            index = self.frame.value
+            base_label = self.session.artifacts.get("image_unit") or "Image intensity"
+            images, label = _ob_display(self.session, base_label, indices=[index])
+            image = images[index]
             mask = region_mask(image.shape, self._measurement_settings())
             figure, axis = plt.subplots()
             try:
                 axis.imshow(image, origin=self.session.section_config("image_plot").get("image_origin", "upper"), cmap=self.cmap.value)
                 axis.imshow(np.ma.masked_where(~mask, np.ones(mask.shape)), cmap="summer", vmin=0, vmax=1,
                             alpha=.3, origin=self.session.section_config("image_plot").get("image_origin", "upper"))
-                axis.set(title=f"Measurement region: {int(mask.sum())} pixels (full original image)", xlabel="x (pixel)", ylabel="y (pixel)")
+                title = f"Measurement region: {int(mask.sum())} pixels (full original image)"
+                if label != base_label:
+                    title = f"Measurement region · {int(mask.sum())} nominal pixels\n{label}"
+                axis.set(title=title, xlabel="x (pixel)", ylabel="y (pixel)")
                 with self.output:
                     self.output.clear_output(wait=True)
                     self.display(figure)
@@ -507,11 +518,31 @@ class VisualizationGUI:
 
     def estimate_center(self):
         try:
+            import numpy as np
             from .geometry import estimate_electrode_center
+            from .ob_support import ob_masks
+            from .reducers import pixel_support
             self._sync()
             if self.region.value != 'circle': raise ValueError('Choose a circular measurement region first.')
-            fit=estimate_electrode_center(self.session.artifacts.require('image_stack'),self._measurement_settings()['roi'],
+            images = self.session.artifacts.require('image_stack')
+            states = self.session.artifacts.get('image_pixel_states') or []
+            footprint = any(isinstance(state, dict) and 'ob_target' in state for state in states)
+            if footprint:
+                if len(states) != len(images):
+                    raise ValueError("OB image support must align with the image stack.")
+                measured = []
+                for image, state in zip(images, states):
+                    support = ob_masks(state, np.shape(image))
+                    valid = pixel_support(image, state, include_imputed=False, include_ob_extrapolated=False)[0]
+                    complete = support is not None and valid.all()
+                    measured.append(image if complete else np.full(np.shape(image), np.nan))
+                if sum(np.isfinite(image).all() for image in measured) < 2:
+                    raise ValueError("Centre estimation requires two fully measured, non-imputed footprint images. Keep or enter the electrode centre explicitly.")
+                images = measured
+            fit=estimate_electrode_center(images,self._measurement_settings()['roi'],
                 pixel_size_um=self.session.artifacts.require('pixel_size_um'),diameter_mm=float(self.electrode_diameter.value))
+            if footprint:
+                fit['ob_support_policy'] = 'measured'
             self.roi_x.value,self.roi_y.value,self.roi_r.value=[str(fit['roi'][key]) for key in ('x0','y0','r0')]
             self.boundary_confirmed.value=False
             self._sync();self.session.configure('quality',centre_estimation=fit)
