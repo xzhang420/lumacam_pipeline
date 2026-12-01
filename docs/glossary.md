@@ -3,7 +3,7 @@
 | Term | Meaning here |
 | --- | --- |
 | **Reduction** | Reconstruct raw detector events into images, in measurement-control/reconstruction software outside this package. |
-| **Processing** | Correct reconstructed images: reference/OB, beam or BG correction, white spots, merging and averaging. |
+| **Processing** | Reference/OB, beam or BG correction of reconstructed images, persistent camera hot-pixel exclusion, merging and averaging. |
 | **Analysis / visualization** | Measure existing processed products, correlate EC, and create tables, figures or movies. It authorizes no upstream rerun. |
 | **NCI** | Neutron capture imaging. The supplied direct-intensity calibration relates image signal to a declared reference thickness. It is not a transmission or Beer–Lambert inversion. |
 | **OB / reference** | Explicit reference image(s) and their preparation, count/exposure identity, calibration and beam normalization. A filename does not establish suitability. |
@@ -21,7 +21,7 @@
 | **ROI** | Selected region of image pixel centers: whole image, circle, rectangle or polygon. It need not represent the entire physical electrode. |
 | **Electrode area** | Explicit physical denominator for an area-normalized thickness measurement. Cropping/masking does not change this declaration. |
 | **Valid zero** | A measured value of zero with supported provenance. It remains a zero even when a quality warning is present. |
-| **Missing / invalid** | Unsupported data, represented as missing with reason/state. Never a fabricated zero or an automatic white-spot replacement. |
+| **Missing / invalid** | Unsupported data represented as missing with a recorded reason or pixel state. |
 | **Imputed** | A finite value affected by a recorded reference floor, preparation or replacement method. It can describe propagated reference support without replacing the sample pixel itself. Its inclusion policy and reason masks are retained. |
 | **Masked out** | Intentionally excluded geometry. It changes represented area; it is not proof that the physical electrode is smaller. |
 | **Source content identity** | SHA-256 of an input used at this stage, including reconstructed TIFF/FITS and needed reference/BG/state metadata. The internal role `raw_sample` means an uncorrected reconstructed image; it does not mean detector TPX3 payloads or authorize reduction. |

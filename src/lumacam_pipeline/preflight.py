@@ -35,11 +35,43 @@ def selected_processing_products(config, *, dataset=None, products=None):
     return dataset, [product for product in products if not product.aggregate and not is_all_runs_sum(product.path)]
 
 
+def automatic_camera_mask_enabled(config):
+    """Automatic inference is confined to native v3 sample processing."""
+    workflow = config.get('workflow', {})
+    options = config.get('images', {})
+    corrections = config.get('corrections', {})
+    transforms_counts = corrections.get('enabled', True) and (
+        (corrections.get('reference_enabled') is not False and
+         (corrections.get('reference_dir') or corrections.get('prepared_reference_path')))
+        or (corrections.get('beam_enabled') is not False and corrections.get('beamhistory_path')))
+    kinds = config.get('project', {}).get('product_kinds', 'final')
+    if isinstance(kinds, str):
+        kinds = [part.strip() for part in kinds.replace(';', ',').split(',')]
+    if 'final' not in (kinds or []):
+        return False
+    declarations = [config.get('input', {})]
+    if not transforms_counts:
+        # For passthrough images, the declared output quantity also describes the input.
+        declarations.append(options)
+        if corrections.get('enabled', True):
+            declarations.append(corrections)
+    for declaration in declarations:
+        if (declaration.get('quantity_kind') not in (None, '', 'unknown', 'reconstructed_counts')
+                or str(declaration.get('unit') or '').strip().lower() not in
+                   ('', 'count', 'counts', 'reconstructed counts')):
+            return False
+    return (workflow.get('role') == 'processing' and workflow.get('scientific_policy') == 'v3'
+            and options.get('camera_hot_pixel_enabled', True)
+            and not options.get('camera_hot_pixel_mask_path')
+            and not options.get('camera_hot_pixel_mask_sha256')
+            and not config.get('corrections', {}).get('input_already_beam_ob_corrected', False))
+
+
 def validate_camera_hot_pixel_scope(config, *, dataset=None, products=None, experiment=None):
     """Verify approval against original selected counts without creating outputs."""
     options = config.get('images', {})
     path, digest = options.get('camera_hot_pixel_mask_path'), options.get('camera_hot_pixel_mask_sha256')
-    if not path and not digest:
+    if not options.get('camera_hot_pixel_enabled', True) or (not path and not digest):
         return None
     from .time_contract import ContractError
     if not path or not digest:
@@ -125,10 +157,10 @@ def validate_action_settings(config, actions, role=None):
                 kind = output_quantity(config,reference_active,beam_active)['kind']
         if kind not in {'reconstructed_counts','normalized_counts'}:
             issues.append(issue('QUANTITY_REDUCER_INCOMPATIBLE',f'Temporal sum is undefined for {kind}.',setting='images.merge_method',question='Use mean/median, or declare a supported count quantity from trusted metadata.'))
-    if 'images' in actions and config.get('images',{}).get('white_spot_enabled',False):
-        from .white_spots import filter_settings
-        try: filter_settings(config['images'])
-        except ValueError as exc: issues.append(issue('WHITE_SPOT_SETTINGS_INVALID',str(exc),action='images'))
+    if role != 'visualization' and config.get('images', {}).get('white_spot_enabled', False):
+        issues.append(issue('WHITE_SPOT_FILTER_RETIRED',
+            'White-spot replacement has been retired. Disable it before running a new processing recipe.',
+            setting='images.white_spot_enabled'))
     ec_actions = {'electrochemistry','synchronization','combined_plot','combined_video','nci_event_outputs','cycle_summary'}
     if ec_actions.intersection(actions):
         ec = config.get('electrochemistry',{})
@@ -145,7 +177,7 @@ def validate_action_settings(config, actions, role=None):
     return issues
 
 
-def validate_processing_session(session, action):
+def validate_processing_session(session, action, *, image_stage_will_validate=False):
     """Check applicable declarations against trusted artifacts before a save."""
     values = deepcopy(session.config)
     quantity = session.artifacts.get('image_quantity') or {}
@@ -186,7 +218,9 @@ def validate_processing_session(session, action):
             crop = options.get('crop_roi') or {}
             if all(key in crop for key in ('x0','y0','r0')) and float(crop['r0']) <= 0:
                 issues.append(issue('INVALID_ROI','Crop radius must be positive.',setting='images.crop_roi'))
-            if not issues:
+            # The image stage repeats this read-only inventory check before its first write.
+            # Avoid scanning the native detector stack twice in one dispatch.
+            if not issues and not image_stage_will_validate:
                 try:
                     from .sections.images import validate_image_declarations
                     validate_image_declarations(session,options)
@@ -269,7 +303,7 @@ def preflight_processing(preset='operando_nci', config=None, sections=None, expe
         sections += ['images','average']
     report = _report('processing',sections,values,origins)
     supplied_workflow=(config or {}).get('workflow',{})
-    if values.get('images',{}).get('camera_hot_pixel_mask_path') and (
+    if values.get('images',{}).get('camera_hot_pixel_enabled', True) and values.get('images',{}).get('camera_hot_pixel_mask_path') and (
             supplied_workflow.get('scientific_policy','v3')!='v3'
             or supplied_workflow.get('role','processing')!='processing'):
         report['issues'].append(issue('CAMERA_MASK_STAGE_INVALID','Camera masking requires native-grid v3 processing; an explicit legacy or visualization role cannot be upgraded for this operation.'))
@@ -330,6 +364,9 @@ def preflight_processing(preset='operando_nci', config=None, sections=None, expe
             report['inputs'].append({'path':str(values['images']['camera_hot_pixel_mask_path']),
                 'role':'approved_camera_hot_pixel_mask','planned_read':True,
                 'sha256':values['images']['camera_hot_pixel_mask_sha256']})
+        elif automatic_camera_mask_enabled(values) and 'images' in sections:
+            report['camera_hot_pixel_mask'] = {'mode':'automatic', 'status':'planned',
+                'experiment':dataset.experiment, 'variant':project.get('variant')}
         if footprint and {'corrections', 'background'}.intersection(sections):
             from .ob_footprint_io import recipe_inputs
             from .paths import resolve_local_path
@@ -402,9 +439,14 @@ def preflight_processing(preset='operando_nci', config=None, sections=None, expe
             # stage. Upstream products do not yet exist and are never executed
             # during readiness; their declared output quantity is carried in
             # this private artifact view only.
+            if automatic_camera_mask_enabled(values):
+                # This read-only surrogate consumes original counts before the planned
+                # corrections. Output quantity and units remain in image_quantity below.
+                image_values['images'] = {**image_values['images'], 'quantity_kind':'reconstructed_counts', 'unit':'counts'}
             image_values.setdefault('corrections',{})['enabled'] = False
             image_values.setdefault('background',{})['enabled'] = False
             artifacts = ArtifactStore()
+            artifacts.put('read_only_source_plan', True, 'read_only_plan')
             for name,value in {'dataset':dataset,'source_products':products,'results_dir':result}.items():
                 artifacts.put(name,value,'read_only_plan')
             sample_records = report.get('correction_evidence',{}).get('sample_records',[])

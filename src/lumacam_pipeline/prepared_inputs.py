@@ -323,7 +323,8 @@ def validate_processing_correction_inputs(config, dataset, products):
     footprint_recipe = corrections.get("ob_footprint_recipe")
     if footprint_recipe and not reference:
         raise ContractError("OB_FOOTPRINT_REFERENCE_REQUIRED", "Selected footprint recipe requires an enabled raw or prepared OB reference.")
-    if footprint_recipe and config.get("images", {}).get("camera_hot_pixel_mask_path"):
+    if (footprint_recipe and config.get("images", {}).get("camera_hot_pixel_enabled", True)
+            and config.get("images", {}).get("camera_hot_pixel_mask_path")):
         from .preflight import validate_camera_hot_pixel_scope
 
         camera = validate_camera_hot_pixel_scope(config, dataset=dataset, products=products)

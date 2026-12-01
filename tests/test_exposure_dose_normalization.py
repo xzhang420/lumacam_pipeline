@@ -580,7 +580,7 @@ class ExposureDoseTests(unittest.TestCase):
                 _load_v3_images(session,session.config['images'])
             self.assertEqual(before,inventory(root))
 
-    def test_legacy_passthrough_checks_selected_new_basis_and_preserves_filtered_exports(self):
+    def test_legacy_passthrough_checks_selected_new_basis_and_preserves_average_export(self):
         from types import SimpleNamespace
         from lumacam_pipeline.section import PipelineSession
         from lumacam_pipeline.sections.images import ImageLoadSection,AveragingSection
@@ -595,7 +595,6 @@ class ExposureDoseTests(unittest.TestCase):
                 selected_config={'workflow':{'role':'processing','scientific_policy':'legacy'},
                     'corrections':{'enabled':False},'background':{'enabled':False},'reports':{'enabled':False},
                     'images':{'frames_per_merge':2,'merge_method':method,'skip_unreadable':True,'allow_partial':True,
-                        'white_spot_enabled':True,'white_spot_method':'abs','white_spot_threshold':1e5,
                         'crop_roi':{'x0':2,'y0':2,'r0':2}}}
                 session=PipelineSession([ImageLoadSection()],selected_config,preset='exsitu')
                 for key,value in {'dataset':SimpleNamespace(run=lambda name:None),
@@ -619,11 +618,12 @@ class ExposureDoseTests(unittest.TestCase):
                 np.testing.assert_allclose(values['image_stack'][0],120,rtol=1e-6,atol=1e-6)
                 self.assertEqual(values['normalization_basis'][contract.FIELD]['target_dose'],120)
                 self.assertEqual(values['image_quantity'],{'kind':'normalized_counts','unit':contract.UNIT})
-                for path in (root/('compatible-'+method)/'images/white_spot_filtered_frames').glob('*.tiff'):
-                    self.assertEqual(contract.image_basis(path)[contract.FIELD]['target_dose'],120)
+                self.assertFalse((root/('compatible-'+method)/'images/white_spot_filtered_frames').exists())
                 for name,value in values.items():session.artifacts.put(name,value,'images')
                 averaged=AveragingSection().run(session,{'method':method,'filename':'average.tiff'})
-                self.assertEqual(contract.image_basis(averaged.outputs['average_image_path'])['unit'],contract.UNIT)
+                basis=contract.image_basis(averaged.outputs['average_image_path'])
+                self.assertEqual(basis[contract.FIELD]['target_dose'],120)
+                self.assertEqual(basis['unit'],contract.UNIT)
             corrupt=root/'corrupt.tiff';corrupt.write_bytes(b'bad selected legacy payload')
             session=selected_session((good,corrupt),'partial-legacy')
             output=ImageLoadSection().run(session,session.config['images']).outputs

@@ -82,7 +82,6 @@ class ConsumerTests(unittest.TestCase):
                 f'{(BASE+timedelta(seconds=t)).isoformat()},2\n' for t in [0,12,14,16,180]))
             config['corrections'].update(reference_enabled=False,reference_beam_integral_per_minute=120.)
             config['timing'].update(beam_gap_policy='bounded_hold',beam_max_interval_seconds=2.,beam_gap_hold_seconds=11.)
-            config['images']={'white_spot_enabled':True}
             session=create_session('operando_nci',config)
             for section in ('project','corrections','images','average'):
                 result=session.run(section)
@@ -125,7 +124,7 @@ class ConsumerTests(unittest.TestCase):
         second=deepcopy(events[0]);second['start']=(BASE+timedelta(seconds=12)).isoformat();second['end']=(BASE+timedelta(seconds=15)).isoformat()
         self.assertEqual(len(annotate_disruptions([axis],events+[second],BASE,15)),1)
 
-    def test_crop_filter_and_merge_preserve_invalid_support(self):
+    def test_crop_and_merge_preserve_invalid_support(self):
         from test_v3_handover_integration import DerivedIntegrationTests
         fixture_case=DerivedIntegrationTests();fixture_case.setUp()
         self.addCleanup(fixture_case.doCleanups)
@@ -137,7 +136,8 @@ class ConsumerTests(unittest.TestCase):
             'AcquisitionTime':BASE.isoformat()}))
         np.savez_compressed(str(disrupted)+'.validity.npz',**states(True))
         session=fixture_case.session([valid,disrupted],images={'frames_per_merge':2,'merge_method':'mean',
-            'crop_roi':{'x0':2,'y0':2,'r0':1},'white_spot_enabled':True})
+            'crop_roi':{'x0':2,'y0':2,'r0':1}})
+        session.config['corrections']['input_already_beam_ob_corrected']=True
         result=session.run('images')
         self.assertEqual(result.state.value,'completed',result.message)
         np.testing.assert_equal(session.artifacts.require('image_stack')[0],8.)
@@ -161,6 +161,7 @@ class ConsumerTests(unittest.TestCase):
         inline={'beam_disruption':True,'validity_required':True,'beam_gap_audit':audit,
             'AcquisitionTime':BASE.isoformat()}
         session=fixture_case.session([valid,disrupted],images={'allow_partial':True})
+        session.config['corrections']['input_already_beam_ob_corrected']=True
         tifffile.imwrite(disrupted,np.zeros((4,4),np.float32),metadata=None,description=json.dumps(inline))
         with self.assertRaisesRegex(Exception,'SOURCE_STATE_REQUIRED'):validate_image_declarations(session)
         np.savez_compressed(str(disrupted)+'.validity.npz',**states(True))

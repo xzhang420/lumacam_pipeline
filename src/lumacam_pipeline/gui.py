@@ -34,7 +34,6 @@ from .modes import LEGACY_MODE_ALIASES, MODE_DESCRIPTIONS, MODE_OPTIONS, display
 from .path_browser import InlinePathBrowser
 from .presets import PRESETS, create_session
 from .prepared_inputs import prepared_ob_integral
-from .sections.images import preview_white_spots
 
 
 def _create_gui_session(preset, config=None):
@@ -163,11 +162,12 @@ class LumacamPipelineGUI:
         self._add_camera_mask_controls(images)
 
     def _add_camera_mask_controls(self, images):
-        """Review fixed camera-coordinate exclusions separately from gamma filtering."""
+        """Configure persistent camera-coordinate exclusions and reviewed overrides."""
         self._camera_inspection = None
         self._camera_preview = None
         self._camera_review_identity = None
         self._camera_updating = False
+        self.camera_hot_pixel_enabled = self._checkbox("Exclude persistent camera hot pixels", True)
         self.camera_alignment = self._checkbox("I confirm the selected original frames share the same camera-coordinate grid")
         self.camera_inspect_btn = self._button("Inspect original count percentiles")
         self.camera_table = self.w.HTML()
@@ -190,31 +190,37 @@ class LumacamPipelineGUI:
         self.camera_approve_btn.disabled = True
         self.camera_saved_path = self._text("Existing approved mask file")
         self.camera_load_btn = self._button("Load approved mask and enable")
-        self.camera_disable_btn = self._button("Disable fixed camera mask")
-        self.camera_active_status = self.w.HTML("<small>Active fixed camera mask: disabled.</small>")
-        self.camera_status = self.w.HTML("<small>Fixed camera mask disabled. No scientific cutoffs are selected.</small>")
+        self.camera_automatic_btn = self._button("Use automatic mask")
+        self.camera_active_status = self.w.HTML()
+        self.camera_status = self.w.HTML()
         self.camera_output = self.w.Output()
         box = self.w.Accordion(children=[self._section([
             self.w.HTML("<p>Review recurring bright regions in <b>original reconstructed counts</b> from one experiment and variant. "
-                        "This fixed exclusion is separate from the per-frame white-spot filter. "
                         "A recurring real feature can also be a candidate. Select only regions justified for exclusion. "
-                        "Use a named <b>Analysis name</b> before enabling a mask.</p>"),
+                        "Use a named <b>Analysis name</b> for a reviewed mask.</p>"),
             self.camera_alignment, self.camera_inspect_btn, self.camera_table,
             self.camera_population, self.camera_percentile, self.camera_multiplier,
             self.camera_recurrence, self.camera_minimum_hits, self.camera_minimum_population,
             self.camera_candidates_btn, self.camera_regions, self.camera_preview_btn,
             self.camera_output, self.camera_confirm, self.camera_approve_btn,
-            self.camera_saved_path, self._row([self.camera_load_btn, self.camera_disable_btn]),
-            self.camera_active_status, self.camera_status,
+            self.camera_saved_path, self._row([self.camera_load_btn, self.camera_automatic_btn]),
+            self.camera_status,
         ])], selected_index=None)
-        box.set_title(0, "Fixed camera hot-pixel mask (optional; explicit review)")
-        images.children = (*images.children, box)
+        box.set_title(0, "Review or load a camera hot-pixel mask")
+        images.children = (*images.children, self.camera_hot_pixel_enabled,
+                           self.w.HTML("<small>Native v3 count processing automatically tests each experiment and variant. "
+                                       "A coordinate must exceed 10 × the frame's positive-pixel P95 in more than 10% "
+                                       "of its eligible frames, with at least two hits. A reviewed mask takes precedence. "
+                                       "A single hit cannot trigger an automatic exclusion.</small>"),
+                           self.camera_active_status, box)
+        self.camera_hot_pixel_enabled.observe(self._camera_enabled_changed, names="value")
+        self._restore_camera_enabled()
         for button, callback in ((self.camera_inspect_btn, self._inspect_camera_counts),
                                  (self.camera_candidates_btn, self._find_camera_candidates),
                                  (self.camera_preview_btn, self._preview_camera_regions),
                                  (self.camera_approve_btn, self._approve_camera_regions),
                                  (self.camera_load_btn, self._load_camera_mask),
-                                 (self.camera_disable_btn, self._disable_camera_mask)):
+                                 (self.camera_automatic_btn, self._use_automatic_camera_mask)):
             button.on_click(lambda _, callback=callback: self._camera_action(callback))
         for field in (self.data_path, self.experiment, self.variant, self.images_pattern,
                       self.metadata_pattern, self.run_regex, self.camera_alignment):
@@ -224,6 +230,21 @@ class LumacamPipelineGUI:
             field.observe(self._camera_settings_changed, names="value")
         self.camera_regions.observe(self._invalidate_camera_preview, names="value")
         self.analysis_name.observe(self._invalidate_camera_preview, names="value")
+
+    def _restore_camera_enabled(self):
+        self._loading_config = True
+        try:
+            self.camera_hot_pixel_enabled.value = self.session.section_config("images").get(
+                "camera_hot_pixel_enabled", not getattr(self.session.config, "migration_required", False),
+            )
+        finally:
+            self._loading_config = False
+        self._refresh_camera_active_status()
+
+    def _camera_enabled_changed(self, change):
+        if not self._loading_config:
+            self.session.configure("images", camera_hot_pixel_enabled=change["new"])
+        self._refresh_camera_active_status()
 
     def _camera_action(self, callback):
         try:
@@ -411,7 +432,8 @@ class LumacamPipelineGUI:
         path = analysis_root_for_proposal(dataset.proposal_root) / "camera_hot_pixel_masks" / (uuid4().hex + ".json")
         path.parent.mkdir(parents=True, exist_ok=True)
         values = approve_camera_mask(self._camera_preview, path)
-        self.session.configure("images", **values)
+        self.session.configure("images", camera_hot_pixel_enabled=True, **values)
+        self.camera_hot_pixel_enabled.value = True
         self.camera_saved_path.value = str(values["camera_hot_pixel_mask_path"])
         self._invalidate_camera_preview()
         self._refresh_camera_active_status()
@@ -431,28 +453,33 @@ class LumacamPipelineGUI:
                   else sha256(path.read_bytes()).hexdigest())
         load_camera_mask(path, digest, experiment=dataset.experiment, variant=self.variant.value, paths=paths)
         values = {"camera_hot_pixel_mask_path": str(path), "camera_hot_pixel_mask_sha256": digest}
-        self.session.configure("images", **values)
+        self.session.configure("images", camera_hot_pixel_enabled=True, **values)
+        self.camera_hot_pixel_enabled.value = True
         self._invalidate_camera_preview()
         self._refresh_camera_active_status()
         self.camera_status.value = "<small>Verified approved fixed mask enabled: <code>" + escape(str(path)) + "</code>.</small>"
         return values
 
-    def _disable_camera_mask(self, _=None):
-        self.session.configure("images", camera_hot_pixel_mask_path="", camera_hot_pixel_mask_sha256="")
-        images = self.session.section_config("images")
-        images.pop("camera_hot_pixel_mask_path", None)
-        images.pop("camera_hot_pixel_mask_sha256", None)
+    def _use_automatic_camera_mask(self, _=None):
+        self.session.configure("images", camera_hot_pixel_enabled=True,
+                               camera_hot_pixel_mask_path="", camera_hot_pixel_mask_sha256="")
+        self.camera_hot_pixel_enabled.value = True
         self._invalidate_camera_preview()
         self._refresh_camera_active_status()
-        self.camera_status.value = "<small>Fixed camera mask disabled. Existing approved evidence is preserved. Save the config to retain this choice.</small>"
+        self.camera_status.value = "<small>Automatic camera mask selected. The saved approval file remains available.</small>"
 
     def _refresh_camera_active_status(self):
         images = self.session.section_config("images")
         path = images.get("camera_hot_pixel_mask_path")
-        self.camera_active_status.value = ("<small>Active fixed camera mask: <code>" + escape(str(path))
-            + "</code><br>SHA-256: <code>" + escape(str(images.get("camera_hot_pixel_mask_sha256", "")))
-            + "</code>. Editing a preview does not replace this saved approval.</small>" if path
-            else "<small>Active fixed camera mask: disabled.</small>")
+        enabled = self.camera_hot_pixel_enabled.value
+        self.camera_automatic_btn.disabled = enabled and not path
+        if path:
+            label = "Reviewed mask" if enabled else "Masking off. Saved review"
+            status = (f"{label}: <code>" + escape(str(path)) + "</code><br>SHA-256: <code>"
+                      + escape(str(images.get("camera_hot_pixel_mask_sha256", ""))) + "</code>.")
+        else:
+            status = "Automatic mask enabled for native v3 count processing." if enabled else "Camera hot-pixel masking off."
+        self.camera_active_status.value = f"<small>{status}</small>"
 
     def _inspect_processing_layout(self, _=None):
         import json
@@ -668,18 +695,6 @@ class LumacamPipelineGUI:
 
         self.frames_per_merge = self._int("Frames/merge", 1)
         self.spatial_merge = self._int("Spatial merge", 1)
-        self.white_spot_enabled = self._checkbox("Remove white spots / hot pixels", False)
-        self.white_spot_size = self._int("White-spot window (px)", 3, width="340px")
-        self.white_spot_method = self.w.Dropdown(
-            description="Threshold rule",
-            options=(("Automatic noise (MAD)", "mad"), ("Absolute difference", "abs"),
-                     ("Pyerre count-noise", "prop")),
-            value="mad", style={"description_width": "initial"},
-            layout=self.w.Layout(width="380px", min_width="280px"),
-        )
-        self.white_spot_threshold = self._float("White-spot threshold", 8.0, width="340px")
-        self.white_spot_preview_index = self._int("Preview frame (0-based)", 0, width="340px")
-        self.white_spot_preview_btn = self._button("Preview white-spot removal")
         self.load_images_btn = self._button("Load images", "primary")
         self.average_btn = self._button("Write average")
 
@@ -813,9 +828,6 @@ class LumacamPipelineGUI:
             ("BG source", "Uses the selection in Use prepared OB/BG and correct samples for every experiment. Include Background correction in the batch steps to apply it."),
         ])
         image_help = self._term_help([
-            ("White-spot removal", "Replaces bright outliers with their local spatial median before cropping/merging. Off by default. Original files stay untouched; inspect a preview because real small bright features can also be removed."),
-            ("White-spot window", "Odd neighbourhood width in pixels; start with 3 (3 by 3). Larger windows detect larger spots but can remove real detail."),
-            ("White-spot threshold", "Higher means fewer replacements. Automatic noise uses a multiplier of robust residual noise (start at 8); absolute uses current image units; Pyerre count-noise uses threshold times sqrt(max(local median, 0)), intended for count images."),
             ("Frames/merge", "Averages this many consecutive time points into each output frame."),
             ("Spatial merge", "Averages neighbouring pixel blocks; 2 means 2 by 2 pixels."),
             ("Average image", "One image containing the mean of every currently loaded frame."),
@@ -970,12 +982,6 @@ class LumacamPipelineGUI:
         ])
         images = self._section([
             image_help,
-            self.white_spot_enabled,
-            self._row([self.white_spot_size, self.white_spot_method, self.white_spot_threshold]),
-            self._row([self.white_spot_preview_index, self.white_spot_preview_btn]),
-            self.w.HTML("<small>Applies on <b>Load images</b>, including batches, after any corrections already run. "
-                        "Preview before applying. To change finished results, use a new <b>Analysis name</b> and "
-                        "rerun the intended corrections. Filtered frames feed averages, plots and videos.</small>"),
             self._row([self.frames_per_merge, self.spatial_merge]),
             self._row([self.load_images_btn, self.average_btn]),
         ])
@@ -1142,7 +1148,6 @@ class LumacamPipelineGUI:
         self.run_correction_btn.on_click(lambda _: self._run("corrections"))
         self.run_background_btn.on_click(lambda _: self._run("background"))
         self.load_images_btn.on_click(lambda _: self._run("images"))
-        self.white_spot_preview_btn.on_click(self._preview_white_spots)
         self.average_btn.on_click(lambda _: self._run("average"))
         self.measure_btn.on_click(lambda _: self._run("image_measurements"))
         self.plating_btn.on_click(lambda _: self._run("nci_plating_metrics"))
@@ -1435,40 +1440,6 @@ class LumacamPipelineGUI:
             "<tr><th align='left'>Experiment</th><th align='left'>State</th>"
             "<th align='left'>Details</th></tr>" + "".join(table_rows) + "</table>"
         )
-
-    def _preview_white_spots(self, _=None):
-        self._sync_config()
-        with self.output:
-            self.output.clear_output(wait=True)
-            try:
-                import numpy as np
-                import matplotlib.pyplot as plt
-                path, original, filtered, mask, stats = preview_white_spots(
-                    self.session, self.white_spot_preview_index.value,
-                )
-                finite = original[np.isfinite(original)]
-                limits = np.percentile(finite, [1, 99.5]) if finite.size else (0, 1)
-                low, high = float(limits[0]), float(limits[1])
-                if high <= low:
-                    high = low + 1
-                figure, axes = plt.subplots(1, 3, figsize=(12, 4), constrained_layout=True)
-                for axis, image, title in zip(axes[:2], (original, filtered), ("Before", "After")):
-                    axis.imshow(image, cmap="gray", vmin=low, vmax=high)
-                    axis.set_title(title)
-                axes[2].imshow(mask, cmap="gray", vmin=0, vmax=1)
-                axes[2].set_title(f"Replaced pixels: {stats['replaced_pixels']}")
-                for axis in axes:
-                    axis.set_axis_off()
-                self.display(figure)
-                plt.close(figure)
-                print(f"{path.name}: {stats['replaced_pixels']} pixel(s) replaced "
-                      f"({stats['replaced_fraction']:.2%}). Preview only; no TIFFs saved.")
-                if stats["noise_sigma"] == 0:
-                    print("Automatic noise estimate is zero (flat/sparse image). Check the mask; "
-                          "use an absolute threshold if real features are being removed.")
-            except Exception as exc:
-                print(f"{type(exc).__name__}: {exc}")
-        self.refresh_status()
 
     def _prepared_ob_changed(self, change):
         # Never carry a different OB's normalization into the new selection.
@@ -1901,10 +1872,6 @@ class LumacamPipelineGUI:
             self._update_background_controls()
             self.frames_per_merge.value = int(images.get("frames_per_merge", 1))
             self.spatial_merge.value = int(images.get("spatial_pixel_merge", 1))
-            self.white_spot_enabled.value = bool(images.get("white_spot_enabled", False))
-            self.white_spot_size.value = int(images.get("white_spot_size", 3))
-            self.white_spot_method.value = str(images.get("white_spot_method", "mad"))
-            self.white_spot_threshold.value = float(images.get("white_spot_threshold", 8.0))
             roi = measurements.get("roi") or {}
             self.roi_x.value = int(roi.get("x0", 256))
             self.roi_y.value = int(roi.get("y0", 256))
@@ -1950,7 +1917,7 @@ class LumacamPipelineGUI:
             if hasattr(self, "camera_saved_path"):
                 self.camera_saved_path.value = str(images.get("camera_hot_pixel_mask_path", "") or "")
                 self._camera_sources_changed()
-                self._refresh_camera_active_status()
+                self._restore_camera_enabled()
             self._selected_project_config = Path(self.config_path.value).expanduser().resolve()
             message = f"Loaded {self.config_path.value}"
             if preset in LEGACY_MODE_ALIASES:
@@ -1982,7 +1949,8 @@ class LumacamPipelineGUI:
             print(message)
 
     def _sync_config(self):
-        if self.workspace == "processing" and self.session.section_config("images").get("camera_hot_pixel_mask_path"):
+        if (self.workspace == "processing" and self.camera_hot_pixel_enabled.value
+                and self.session.section_config("images").get("camera_hot_pixel_mask_path")):
             self._require_camera_alternative()
         if self.workspace == "processing":
             workflow = self.session.config.setdefault("workflow", {})
@@ -2036,10 +2004,6 @@ class LumacamPipelineGUI:
         self.session.configure(
             "images", frames_per_merge=self.frames_per_merge.value,
             spatial_pixel_merge=self.spatial_merge.value,
-            white_spot_enabled=self.white_spot_enabled.value,
-            white_spot_size=self.white_spot_size.value,
-            white_spot_method=self.white_spot_method.value,
-            white_spot_threshold=self.white_spot_threshold.value,
         )
         roi = {"x0": self.roi_x.value, "y0": self.roi_y.value, "r0": self.roi_r.value}
         self.session.configure("image_measurements", roi=roi, calibrated=self.calibrated.value)

@@ -99,18 +99,18 @@ class DerivedIntegrationTests(unittest.TestCase):
         self.assertEqual(session.artifacts.require('source_tiff_count'),2)
         self.assertNotIn(stale.name,(self.root/'result'/MANIFEST).read_text())
 
-    def test_white_spot_never_repairs_invalid_reference_and_state_survives_crop(self):
+    def test_crop_preserves_invalid_reference_and_isolated_bright_signal(self):
         image=np.ones((8,8));image[4,4]=100;image[1,1]=100
         path=self.write(0,image);invalid=np.zeros((8,8),bool);invalid[1,1]=True
         state={'invalid':invalid,'imputed':np.zeros((8,8),bool),'masked_out':np.zeros((8,8),bool),'reason_REFERENCE_INVALID':invalid}
-        session=self.session([path],images={'white_spot_enabled':True,'white_spot_method':'abs','white_spot_threshold':20,
-            'crop_roi':{'x0':4,'y0':4,'r0':4}},states=[state])
+        session=self.session([path],images={'crop_roi':{'x0':4,'y0':4,'r0':4}},states=[state])
+        session.config['corrections']['input_already_beam_ob_corrected']=True
         outcome=session.run('images');self.assertEqual(outcome.state,SectionState.COMPLETED,outcome.message)
         data=load_processed_images(self.root/'result');stored=data['pixel_states'][0]
         self.assertTrue(np.isnan(data['images'][0][1,1]));self.assertTrue(stored['invalid'][1,1])
-        self.assertFalse(stored['imputed'][1,1]);self.assertTrue(stored['imputed'][4,4])
-        self.assertTrue(stored['reason_REFERENCE_INVALID'][1,1]);self.assertTrue(stored['imputed_white_spot'][4,4])
-        self.assertEqual(data['images'][0][4,4],1)
+        self.assertFalse(stored['imputed'].any())
+        self.assertTrue(stored['reason_REFERENCE_INVALID'][1,1]);self.assertNotIn('imputed_white_spot',stored)
+        self.assertEqual(data['images'][0][4,4],100)
 
     def test_partial_temporal_mean_and_strict_sum_counts_roundtrip(self):
         paths=[self.write(0,[[1,np.nan]]),self.write(1,[[1,1]])]

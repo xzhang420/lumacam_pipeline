@@ -10,7 +10,7 @@ from .config import save_config
 from .handover import atomic_json, file_digest, load_processed_images, publish_processed_dataset, read_pixel_states,dependency_path
 from .image_io import read_image
 from .section import PipelineSession
-from .white_spots import filter_footprint_frame, filter_settings
+from .white_spots import reject_legacy_white_spots
 from .reducers import pixel_support
 from .ob_support import combine_ob_footprint, subtract_ob_first_measured
 from .pixel_states import image_beam_evidence
@@ -20,12 +20,13 @@ def derive_background_variant(source, background, output, *, experiment, variant
                               timestamp_timezone='', pixel_size_um=None, unit='',
                               clip_negatives=False, white_spots=None, zero_policy='valid',
                               strict_contract=False, background_basis=None):
-    """Subtract the selected saved BG and optionally replace bright outliers.
+    """Subtract the selected saved BG and carry forward source pixel states.
 
     Inputs are already beam/OB corrected. A new output directory is required;
     original files and processing history are never modified. No reference,
     geometry, physical calibration or exposure duration is inferred.
     """
+    reject_legacy_white_spots(white_spots or {})
     if zero_policy not in {'valid', 'legacy_zero_invalid'}:
         raise ValueError('Zero policy must be valid or legacy_zero_invalid.')
     output = Path(output).expanduser().resolve()
@@ -90,19 +91,16 @@ def derive_background_variant(source, background, output, *, experiment, variant
     bg_eligible,bg_imputed,bg_masked,bg_invalid=pixel_support(bg,bg_state)
     if not bg_eligible.any() or (not strict_contract and not np.isfinite(bg).all()):
         raise ValueError('Background must have supported finite pixels (legacy direct inputs must be entirely finite).')
-    settings = dict(white_spots or {})
-    selected = filter_settings(settings)
     rows, arrays, states, counts = [], [], [], []
     for index, image in enumerate(dataset['images']):
         source_state = dataset.get('pixel_states')
         state=deepcopy({} if source_state is None else source_state[index])
-        eligible, imputed, masked, invalid = [np.array(value,copy=True) for value in pixel_support(image,state)]
+        _, imputed, masked, invalid = [np.array(value,copy=True) for value in pixel_support(image,state)]
         invalid |= bg_invalid;masked |= bg_masked;imputed |= bg_imputed
-        changed=np.zeros(np.shape(image),bool)
         values = np.asarray(image, dtype=np.float32) - np.asarray(bg, dtype=np.float32)
         values[invalid | masked] = np.nan
         if clip_negatives: values = np.maximum(values, 0)
-        row = {'frame': index, 'replaced_pixels': 0, 'negative_pixels': int(np.count_nonzero(values < 0))}
+        row = {'frame': index, 'negative_pixels': int(np.count_nonzero(values < 0))}
         if np.all(np.asarray(image) == 0):
             row['quality_flag'] = 'all_zero_input_warning'
             if zero_policy == 'legacy_zero_invalid':
@@ -113,26 +111,16 @@ def derive_background_variant(source, background, output, *, experiment, variant
         if support:
             support.update(subtract_ob_first_measured(image,state,bg,bg_state,support,clip_negatives=clip_negatives))
             state.update(support)
-        if selected['enabled']:
-            values, mask, stats, filtered_support = filter_footprint_frame(values, state, filter_size=selected['filter_size'],
-                                                                          method=selected['method'], threshold=selected['threshold'])
-            state.update(filtered_support)
-            row.update(stats)
-            # Retain the exact changed coordinates for review and reproducibility.
-            row['replaced_yx'] = np.argwhere(mask).tolist()
-            imputed |= mask
-            changed |= mask
         values[invalid | masked] = np.nan
         state.update(invalid=invalid,imputed=imputed,masked_out=masked)
         if 'incomplete_area_support' in bg_state:
             state['incomplete_area_support']=np.asarray(state.get('incomplete_area_support',False))|np.asarray(bg_state['incomplete_area_support'])
         if bg_invalid.any():state['reason_PREPARED_BACKGROUND_INVALID']=bg_invalid
-        if changed.any():state['imputed_white_spot']=changed
         states.append(state)
         count=deepcopy(dataset['contributor_counts'][index])
         count['valid_count']=np.where(invalid|masked,0,count['valid_count'])
         count['imputed_count']=np.where(invalid|masked,0,
-            np.where(bg_imputed|changed,count['valid_count'],count['imputed_count']))
+            np.where(bg_imputed,count['valid_count'],count['imputed_count']))
         counts.append(count)
         arrays.append(values); rows.append(row)
     inventory=deepcopy(dataset.get('source_inventory') or {})
@@ -152,7 +140,7 @@ def derive_background_variant(source, background, output, *, experiment, variant
                   'project': {'data_path': str(dataset['root']), 'experiment': experiment, 'variant': variant},
                   'corrections': {'enabled': False, 'input_already_beam_ob_corrected': True},
                   'background': {'enabled': True, 'source_mode':'shared','background_path': 'processing/background.tiff', 'clip_negatives': bool(clip_negatives), 'zero_policy':zero_policy},
-                  'images': {**settings, 'unit': source_unit, 'quantity_kind':quantity.get('kind','unknown'),
+                  'images': {'camera_hot_pixel_enabled': False, 'unit': source_unit, 'quantity_kind':quantity.get('kind','unknown'),
                       'pixel_size_um': dataset['pixel_size_um'], 'frames_per_merge': 1, 'spatial_pixel_merge': 1}}
         session = PipelineSession([], config)
         inherited=[{**record,'path':str(dependency_path(dataset['root'],record))} for record in dataset.get('source_dependencies',[])]
@@ -189,8 +177,7 @@ def derive_background_variant(source, background, output, *, experiment, variant
             'source_dataset_id':dataset['dataset_id'],'source_inventory':inventory,'quantity':quantity,
             'background_source': str(background), 'background_sha256': file_digest(background),
             'clip_negatives': bool(clip_negatives), 'zero_policy':zero_policy, 'background_basis':background_basis,
-            'white_spot_settings': selected, 'frames': rows,
-            'total_replaced_pixels': sum(row['replaced_pixels'] for row in rows)})
+            'frames': rows})
         required={'derivation':'processing/derivation.json','prepared_background':'processing/background.tiff'}
         if background_sidecar.is_file():required['prepared_background_support']='processing/background.tiff.validity.npz'
         if footprint:

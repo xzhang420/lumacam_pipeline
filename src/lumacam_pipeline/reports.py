@@ -210,7 +210,12 @@ def _quantitative_support_text(report):
 def _camera_mask_facts(report, root, payload):
     evidence=payload.get('camera_hot_pixel_mask') or {}
     if not evidence:return
-    report.facts.append(('Approved camera exclusion',evidence.get('approval_sha256','unrecorded')))
+    automatic = evidence.get('mode') == 'automatic'
+    if automatic:
+        report.facts.append(('Automatic camera mask', evidence['status']))
+        report.facts.append(('Persistent camera coordinates', str(len(evidence['selected_coordinates_yx']))))
+    else:
+        report.facts.append(('Approved camera exclusion',evidence.get('approval_sha256','unrecorded')))
     report.facts.append(('Camera exclusion reason','CAMERA_HOT_PIXEL; excluded area is missing, with no extrapolation'))
     frames=evidence.get('application',{}).get('frames',[])
     if frames:
@@ -224,8 +229,10 @@ def _camera_mask_facts(report, root, payload):
         report.facts.append(('Fixed excluded camera area',
             f"{geometry.get('geometric_excluded_pixels',0)} / {geometry.get('nominal_pixels',0)} native pixels"))
         report.links.append(('Complete camera-mask application audit',root/MANIFEST))
-    approval=evidence.get('published_approval',{})
-    if approval.get('path'):report.links.append(('Reviewed camera-mask evidence',contained_path(root,approval['path'])))
+    record = evidence.get('published_evidence' if automatic else 'published_approval', {})
+    if record.get('path'):
+        report.links.append(('Automatic camera-mask evidence' if automatic else 'Reviewed camera-mask evidence',
+                             contained_path(root, record['path'])))
 
 
 def _beam_log_link(report, metadata, *, published=None):

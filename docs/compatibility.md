@@ -1,5 +1,13 @@
 # Compatibility with 0.4.0
 
+Native v3 count processing defaults to a persistent detector-coordinate mask.
+Historical white-spot settings and pixel-state provenance remain readable. The
+per-frame white-spot replacement filter is retired. For new processing with an
+older configuration, remove `images.white_spot_enabled` or set it to `False`.
+Set `images.camera_hot_pixel_enabled = False` to explicitly turn off both
+automatic and reviewed camera hot-pixel masking. Use a new analysis name for
+the changed processing recipe and keep prior publications and their snapshots.
+
 Background-cache/resume repairs preserve unchanged valid reuse. Beam-active
 completion checks also compare each experiment's effective prepared-input bytes
 and sidecars, so replacing a per-experiment BG at an unchanged path cannot retain

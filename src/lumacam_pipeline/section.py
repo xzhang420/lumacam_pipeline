@@ -208,8 +208,10 @@ class PipelineSession:
                         result_directory=self.artifacts.get('results_dir'))
             if (self.config.get('workflow', {}).get('role') == 'processing'
                     and self.config.get('workflow', {}).get('scientific_policy') == 'v3'):
-                from .preflight import validate_processing_session
-                issues = validate_processing_session(self,section_id)
+                from .preflight import automatic_camera_mask_enabled, validate_processing_session
+                defer_camera_scan = (section_id == 'images' and automatic_camera_mask_enabled(self.config)
+                                     and bool(self.artifacts.get('source_products')))
+                issues = validate_processing_session(self, section_id, image_stage_will_validate=defer_camera_scan)
                 if issues:
                     outcome = SectionOutcome(section_id,SectionState.FAILED,
                         '; '.join(f"{row['code']}: {row['message']}" for row in issues),
@@ -225,12 +227,14 @@ class PipelineSession:
             from .dose_normalization import active as own_dose_active
             defer_new_image_snapshot=False
             if section_id=='images':
+                from .preflight import automatic_camera_mask_enabled
                 from .dose_normalization import FIELD,advertises_new_input
                 selected_paths=self.artifacts.get('analysis_image_paths') or self.artifacts.get('corrected_image_paths')
                 if selected_paths is None:
                     selected_paths=[p.path for p in self.artifacts.get('source_products',[]) if not getattr(p,'aggregate',False)]
                 defer_new_image_snapshot=(FIELD in (self.artifacts.get('normalization_basis') or {})
-                    or bool(config.get('camera_hot_pixel_mask_path'))
+                    or (automatic_camera_mask_enabled(self.config) and bool(self.artifacts.get('source_products')))
+                    or bool(config.get('camera_hot_pixel_enabled', True) and config.get('camera_hot_pixel_mask_path'))
                     or any(advertises_new_input(path) for path in selected_paths))
             if (self.config.get('workflow', {}).get('role') == 'processing' and section_id != 'project'
                     and not own_dose_active(self.config) and not defer_new_image_snapshot):

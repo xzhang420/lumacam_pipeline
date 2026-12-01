@@ -185,33 +185,32 @@ class CameraMaskProcessingTests(unittest.TestCase):
             self.assertEqual([row['original_source'] for row in frames],[str(path.resolve()) for path in paths])
             self.assertEqual([row['selected_source_index'] for row in frames],[0,1])
 
-    def test_public_crop_gamma_temporal_spatial_publication_and_portability(self):
+    def test_public_crop_temporal_spatial_publication_and_portability(self):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary); _, paths, config=fixture(root)
             before=[file_digest(path) for path in paths]
-            config['images'].update(white_spot_enabled=True,white_spot_method='abs',white_spot_threshold=5,
-                frames_per_merge=2,spatial_pixel_merge=2,crop_roi={'x0':3,'y0':3,'r0':2})
+            config['images'].update(frames_per_merge=2,spatial_pixel_merge=2,crop_roi={'x0':3,'y0':3,'r0':2})
             session=create_processing_session('exsitu',config)
             for action in ('project','images','average'):
                 outcome=session.run(action)
                 self.assertEqual(outcome.state,SectionState.COMPLETED,outcome.message)
             result=session.artifacts.require('results_dir')
             loaded=load_processed_images(result)
-            np.testing.assert_allclose(loaded['images'][0],3.)
+            np.testing.assert_allclose(loaded['images'][0],[[3.,3.],[3.,5.]])
             state=loaded['pixel_states'][0]
             np.testing.assert_allclose(state['spatial_area_fraction'],[[.75,1],[1,1]])
             self.assertTrue(state['reason_CAMERA_HOT_PIXEL'][0,0])
-            np.testing.assert_allclose(session.artifacts.require('average_image'),3.)
+            np.testing.assert_allclose(session.artifacts.require('average_image'),[[3.,3.],[3.,5.]])
             from lumacam_pipeline.measurements import measure_stack
             measured,_,columns,_=measure_stack(loaded['images'],loaded['times'],{'methods':['mean']},pixel_states=loaded['pixel_states'])
-            self.assertAlmostEqual(measured[columns['mean']][0],3.)
+            self.assertAlmostEqual(measured[columns['mean']][0],3.5)
             payload=json.loads((result/MANIFEST).read_text())
             approval=payload['camera_hot_pixel_mask']['published_approval']
             self.assertEqual(file_digest(result/approval['path']),config['images']['camera_hot_pixel_mask_sha256'])
             self.assertEqual(before,[file_digest(path) for path in paths])
             copied=root/'portable';shutil.copytree(result,copied)
             shutil.rmtree(root/'proposal');(root/'approved.json').unlink()
-            np.testing.assert_allclose(load_processed_images(copied)['images'][0],3.)
+            np.testing.assert_allclose(load_processed_images(copied)['images'][0],[[3.,3.],[3.,5.]])
             (copied/approval['path']).write_text('{}')
             with self.assertRaisesRegex(ValueError,'provenance|changed|missing'):
                 load_processed_images(copied)

@@ -123,10 +123,7 @@ class CameraMaskGuiTests(unittest.TestCase):
             self.gui._approve_camera_regions()
         self.assertFalse((self.proposal / "analysis").exists())
 
-    def test_approval_is_unique_proposal_evidence_and_load_disable_preserve_gamma(self):
-        self.gui.white_spot_enabled.value = True
-        self.gui._sync_config()
-        gamma = {key: value for key, value in self.gui.session.config["images"].items() if key.startswith("white_spot")}
+    def test_approval_is_unique_and_off_keeps_verified_review(self):
         preview, values = self.approved()
         path = Path(values["camera_hot_pixel_mask_path"])
         self.assertEqual(path.parent, self.proposal / "analysis" / "camera_hot_pixel_masks")
@@ -136,12 +133,14 @@ class CameraMaskGuiTests(unittest.TestCase):
         np.testing.assert_array_equal(actual, preview.mask)
         self.assertFalse(self.gui.camera_confirm.value)
         self.assertTrue(self.gui.camera_approve_btn.disabled)
-        self.gui._disable_camera_mask()
-        self.assertNotIn("camera_hot_pixel_mask_path", self.gui.session.config["images"])
-        self.assertNotIn("camera_hot_pixel_mask_sha256", self.gui.session.config["images"])
+        self.gui.camera_hot_pixel_enabled.value = False
+        images = self.gui.session.config["images"]
+        self.assertFalse(images["camera_hot_pixel_enabled"])
+        self.assertEqual({key: images[key] for key in values}, values)
+        self.assertIn("Masking off", self.gui.camera_active_status.value)
         self.assertTrue(path.is_file())
         self.assertEqual(self.gui._load_camera_mask(), values)
-        self.assertEqual(gamma, {key: value for key, value in self.gui.session.config["images"].items() if key.startswith("white_spot")})
+        self.assertTrue(self.gui.camera_hot_pixel_enabled.value)
         self.gui.camera_regions.value = (2,)
         self.assertEqual(self.gui.session.config["images"]["camera_hot_pixel_mask_path"], str(path))
         self.assertIn(str(path), self.gui.camera_active_status.value)
@@ -181,28 +180,37 @@ class CameraMaskGuiTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Stale"):
             self.gui._approve_camera_regions()
         self.assertFalse(list((self.proposal / "analysis").rglob("*.json")))
-        self.assertNotIn("camera_hot_pixel_mask_path", self.gui.session.config["images"])
+        self.assertFalse(self.gui.session.config["images"].get("camera_hot_pixel_mask_path"))
 
-    def test_saved_config_reopens_and_disabled_sync_has_no_mask_settings(self):
+    def test_off_roundtrip_and_automatic_selection_preserve_saved_evidence(self):
         self.gui._sync_config()
-        images = deepcopy(self.gui.session.config["images"])
-        self.assertFalse(any(key.startswith("camera_hot_pixel") for key in images))
+        self.assertTrue(self.gui.session.config["images"]["camera_hot_pixel_enabled"])
+        self.assertIn("Automatic", self.gui.camera_active_status.value)
+        self.assertTrue(self.gui.camera_automatic_btn.disabled)
         _, values = self.approved()
+        self.gui.camera_hot_pixel_enabled.value = False
         self.gui._sync_config()
         target = self.proposal / "analysis" / "lumacam_pipeline.ini"
         save_config(target, self.gui.preset.value, self.gui.session.config)
         reopened = LumacamPipelineGUI("exsitu", workspace="processing")
         reopened.config_path.value = str(target)
         reopened._load_config(None)
+        self.assertFalse(reopened.camera_hot_pixel_enabled.value)
         self.assertEqual(reopened.camera_saved_path.value, values["camera_hot_pixel_mask_path"])
         self.assertIn(values["camera_hot_pixel_mask_sha256"], reopened.camera_active_status.value)
-        reopened._disable_camera_mask()
+        reopened.camera_hot_pixel_enabled.value = True
+        self.assertIn("Reviewed mask", reopened.camera_active_status.value)
+        self.assertFalse(reopened.camera_automatic_btn.disabled)
+        reopened._use_automatic_camera_mask()
         reopened._sync_config()
-        self.assertEqual(images, reopened.session.config["images"])
+        self.assertTrue(reopened.session.config["images"]["camera_hot_pixel_enabled"])
+        self.assertFalse(reopened.session.config["images"].get("camera_hot_pixel_mask_path"))
+        self.assertIn("Automatic", reopened.camera_active_status.value)
+        self.assertTrue(Path(values["camera_hot_pixel_mask_path"]).is_file())
 
     def test_loaded_mask_rejects_different_variant_without_mutating_config(self):
         _, values = self.approved()
-        self.gui._disable_camera_mask()
+        self.gui.camera_hot_pixel_enabled.value = False
         self.gui.variant.value = "other"
         before = deepcopy(self.gui.session.config)
         with self.assertRaisesRegex(ValueError, "scope differs"):
@@ -221,7 +229,7 @@ class CameraMaskGuiTests(unittest.TestCase):
         self.assertFalse(store.has("average_image"))
         store.put("image_stack", [np.ones((2, 2))], "images")
         store.put("average_image", np.ones((2, 2)), "average")
-        self.gui._disable_camera_mask()
+        self.gui.camera_hot_pixel_enabled.value = False
         self.assertFalse(store.has("image_stack"))
         self.assertFalse(store.has("average_image"))
 
@@ -288,7 +296,7 @@ class CameraMaskGuiTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Inspect|Preview"):
                     self.gui._approve_camera_regions()
                 self.assertFalse((self.proposal / "analysis").exists())
-                self.assertNotIn("camera_hot_pixel_mask_path", self.gui.session.config["images"])
+                self.assertFalse(self.gui.session.config["images"].get("camera_hot_pixel_mask_path"))
 
     def test_multiplier_preserves_user_decimal_text_for_core(self):
         self.candidates()

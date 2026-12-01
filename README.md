@@ -38,6 +38,8 @@ Launchers use this folder's Python kernel and an authenticated Jupyter session o
 2. **Operando series:** open its published result or existing processed-image folder in the visualization notebook. Choose a named profile, declare the ROI/calibration needed for your measurements, then validate and run those sections. Add EC only when wanted; quantitative EC thickness needs its own explicit counter and calibration declarations.
 3. **Portable TIFF/FITS or ToF:** select the image folder/file directly in the visualization notebook. Declare known units/quantity and select a FITS image HDU when ambiguous. Reconstructed ToF cubes have their own action. Unknown physical calibration remains unknown.
 
+Native v3 count processing excludes persistent camera hot pixels by default. Choose automatic masking, a reviewed mask, or off in the processing notebook. [Camera hot-pixel controls](user_manual.md#review-a-camera-hot-pixel-mask)
+
 For every task: **select → review settings and inputs → validate → run selected actions → open the report and actual figures → reopen the saved config/profile later**. A blocked validation gives the missing requirement; it does not run another scientific step for you.
 
 ## Find and reopen your work

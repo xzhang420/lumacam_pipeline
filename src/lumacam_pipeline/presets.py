@@ -6,7 +6,6 @@ from copy import deepcopy
 
 from .section import PipelineSession
 from .sections import default_sections
-from .white_spots import DEFAULTS as WHITE_SPOT_DEFAULTS
 
 
 COMMON = {
@@ -44,7 +43,6 @@ COMMON = {
     },
     "background": {"enabled": False, "source_mode": "auto", "background_path": "", "n_images": 7, "clip_negatives": True},
     "images": {
-        **WHITE_SPOT_DEFAULTS,
         "enabled": True,
         "frames_per_merge": 1,
         "spatial_pixel_merge": 1,

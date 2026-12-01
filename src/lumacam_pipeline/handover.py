@@ -173,6 +173,204 @@ def _source_dependencies(session,root):
     return records,proposal
 
 
+CAMERA_MASK_EVIDENCE = 'processing/camera_hot_pixel_mask.json'
+
+
+def camera_mask_mode(config, *, imported_dose_basis=False):
+    from .preflight import automatic_camera_mask_enabled
+
+    options = config.get('images', {})
+    if not options.get('camera_hot_pixel_enabled', True):
+        return None
+    if options.get('camera_hot_pixel_mask_path') or options.get('camera_hot_pixel_mask_sha256'):
+        return 'manual'
+    if not imported_dose_basis and automatic_camera_mask_enabled(config):
+        return 'automatic'
+    return None
+
+
+def native_camera_mask_paths(config, products):
+    """Select the original per-run inputs in their declared acquisition order."""
+    from .time_contract import ContractError
+
+    products = [product for product in products
+                if not product.aggregate and not is_all_runs_sum(product.path)]
+    if any(getattr(product, 'kind', 'final') != 'final' for product in products):
+        raise ContractError('CAMERA_MASK_SOURCE_INVALID', 'Automatic masking requires final reconstructed per-run products.')
+    known_runs = [product.run for product in products if product.run]
+    if len(set(known_runs)) != len(known_runs):
+        raise ContractError('CAMERA_MASK_SOURCE_INVALID', 'Select one reconstructed frame per acquisition run.')
+    variants = {product.variant for product in products if getattr(product, 'variant', None)}
+    variant = config.get('project', {}).get('variant') or ''
+    if len(variants) > 1 or (variant and variants and variants != {variant}):
+        raise ContractError('CAMERA_MASK_SOURCE_INVALID', 'Select final reconstructed frames matching one declared image variant.')
+    return [product.path for product in products], variant or next(iter(variants), 'default')
+
+
+def check_camera_mask_publication(root, mode):
+    """Preserve published results if the camera-mask policy would change."""
+    from .time_contract import ContractError
+
+    if root is None:
+        return None
+    manifest = Path(root) / MANIFEST
+    if not manifest.is_file():
+        return None
+    previous = json.loads(manifest.read_text(encoding='utf-8'))
+    evidence = previous.get('camera_hot_pixel_mask') or {}
+    saved_mode = evidence.get('mode', 'manual') if evidence else None
+    if saved_mode != mode:
+        raise ContractError('CAMERA_MASK_OUTPUT_CONFLICT',
+            'The published camera-mask mode differs. Choose a new Analysis name.')
+    return previous
+
+
+def verify_published_automatic_mask(root, payload):
+    """Read the proof once and bind its exact bytes and content to the manifest."""
+    camera = payload.get('camera_hot_pixel_mask') or {}
+    if camera.get('mode') != 'automatic':
+        return None
+    record = camera.get('published_evidence')
+    if (not record or record.get('path') != CAMERA_MASK_EVIDENCE or
+            payload.get('required_provenance', {}).get('camera_hot_pixel_mask') != record):
+        raise ValueError('Automatic camera-mask evidence is missing its required provenance.')
+    content = contained_path(root, record['path']).read_bytes()
+    if hashlib.sha256(content).hexdigest() != record.get('sha256'):
+        raise ValueError('Automatic camera-mask provenance changed.')
+    if json.loads(content) != {key: value for key, value in camera.items() if key != 'published_evidence'}:
+        raise ValueError('Automatic camera-mask evidence differs from the processed manifest.')
+    return record
+
+
+def camera_source_description(path, root):
+    try:
+        return Path(os.path.relpath(path, root)).as_posix()
+    except ValueError:
+        # Windows cannot express a relative path between different drives.
+        return str(path)
+
+
+def _portable_camera_evidence(value, root):
+    """Leave source path descriptions relative to the published result."""
+    if isinstance(value, dict):
+        return {key: (
+            camera_source_description(item, root)
+            if key in {'path', 'source', 'original_source'} and isinstance(item, str) and Path(item).is_absolute()
+            else _portable_camera_evidence(item, root)
+        ) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_portable_camera_evidence(item, root) for item in value]
+    return value
+
+
+def camera_publication_evidence(session, root, mode, previous, *, evidence=None):
+    from .time_contract import ContractError
+
+    if evidence is None:
+        evidence = session.artifacts.get('camera_hot_pixel_mask')
+    if mode is None:
+        if evidence:
+            raise ContractError('CAMERA_MASK_EVIDENCE_REQUIRED', 'Camera-mask settings changed. Rerun the image stage.')
+        return None, None, None
+    if not evidence or evidence.get('mode', 'manual' if evidence.get('approval_sha256') else None) != mode:
+        raise ContractError('CAMERA_MASK_EVIDENCE_REQUIRED', 'Run the image stage with the current camera-mask settings before publication.')
+
+    if mode == 'manual':
+        from .preflight import validate_camera_hot_pixel_scope
+
+        validate_camera_hot_pixel_scope(session.config, dataset=session.artifacts.get('dataset'),
+            products=session.artifacts.get('source_products'), experiment=session.artifacts.get('experiment'))
+        options = session.config['images']
+        expected = options['camera_hot_pixel_mask_sha256']
+        if evidence.get('approval_sha256') != expected:
+            raise ContractError('CAMERA_MASK_EVIDENCE_REQUIRED', 'Loaded images use a different approval. Rerun the image stage.')
+        content = Path(options['camera_hot_pixel_mask_path']).read_bytes()
+        if hashlib.sha256(content).hexdigest() != expected:
+            raise ContractError('CAMERA_MASK_APPROVAL_CHANGED', 'The camera mask approval changed before publication.')
+        record_key = 'published_approval'
+    else:
+        evidence = {
+            **_portable_camera_evidence(_json_value(evidence), root),
+            'reason': 'CAMERA_HOT_PIXEL',
+        }
+        content = (json.dumps(evidence, indent=2, sort_keys=True, allow_nan=False) + '\n').encode('utf-8')
+        expected = hashlib.sha256(content).hexdigest()
+        record_key = 'published_evidence'
+
+    record = {'path': CAMERA_MASK_EVIDENCE, 'sha256': expected}
+    saved = (previous or {}).get('camera_hot_pixel_mask', {}).get(record_key)
+    target = contained_path(root, CAMERA_MASK_EVIDENCE)
+    if (previous is not None and (saved != record or not target.is_file())) or (
+            target.exists() and (not target.is_file() or file_digest(target) != expected)):
+        raise ContractError('CAMERA_MASK_OUTPUT_CONFLICT', 'The published camera-mask evidence differs. Choose a new Analysis name.')
+    return {**_json_value(evidence), record_key: record, 'reason': 'CAMERA_HOT_PIXEL'}, record, content
+
+
+def _verify_automatic_publication_sources(session):
+    from .automatic_camera_mask import verify_automatic_camera_mask_sources
+    from .preflight import selected_processing_products
+    from .time_contract import ContractError
+
+    artifacts = session.artifacts
+    evidence = artifacts.require('camera_hot_pixel_mask')
+    paths, variant = native_camera_mask_paths(session.config, artifacts.require('source_products'))
+    if evidence.get('experiment') != str(artifacts.require('experiment')) or evidence.get('variant') != str(variant):
+        raise ContractError('CAMERA_MASK_EVIDENCE_REQUIRED', 'Loaded images have a different automatic mask scope. Rerun the image stage.')
+    try:
+        verify_automatic_camera_mask_sources(evidence, paths=paths)
+        if session.config.get('project', {}).get('data_path'):
+            fresh_dataset, fresh_products = selected_processing_products(session.config)
+            fresh_paths, fresh_variant = native_camera_mask_paths(session.config, fresh_products)
+            observed = [Path(path).absolute() for path in fresh_paths if Path(path).is_file()]
+            expected = [Path(path).absolute() for path in paths if Path(path).is_file()]
+            if fresh_dataset.experiment != str(artifacts.require('experiment')) or fresh_variant != variant or observed != expected:
+                raise ValueError('The discoverable native acquisition selection differs.')
+    except (OSError, ValueError) as exc:
+        raise ContractError('SOURCE_CONTENT_CHANGED', 'Automatic camera-mask inputs changed after the image stage.') from exc
+
+
+def _install_camera_evidence(path, content):
+    """Publish complete evidence without replacing a competing publication."""
+    from .time_contract import ContractError
+
+    def preserve_existing():
+        if not path.exists():
+            return False
+        if path.is_file() and path.read_bytes() == content:
+            return True
+        raise ContractError('CAMERA_MASK_OUTPUT_CONFLICT', 'Different camera-mask evidence occupies the result path.')
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if preserve_existing():
+        return
+
+    # Prepare on the destination filesystem. The directory lock serializes
+    # cooperating publishers even on shares that do not support hard links.
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix='.camera-mask-')
+    stage = Path(name)
+    lock = path.with_name(f'.{path.name}.lock')
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(content)
+        try:
+            lock.mkdir()
+        except FileExistsError as exc:
+            if preserve_existing():
+                return
+            raise ContractError(
+                'CAMERA_MASK_OUTPUT_BUSY',
+                f'Camera-mask publication has a lock at {lock}. Retry after the publisher finishes. '
+                'An interrupted publisher may leave this empty lock directory.',
+            ) from exc
+        try:
+            if not preserve_existing():
+                os.replace(stage, path)
+        finally:
+            lock.rmdir()
+    finally:
+        stage.unlink(missing_ok=True)
+
+
 def publish_processed_dataset(session):
     """Publish values plus portable support; the final manifest is written last."""
     from . import __version__
@@ -193,12 +391,20 @@ def publish_processed_dataset(session):
     inventory=_stable_source_inventory(session.artifacts.get('source_inventory') or {'status':'complete','loaded_sources':list(map(str,paths)),'failed_sources':[]})
     if inventory.get('publication_allowed') is False or (inventory.get('status')=='incomplete' and not inventory.get('allow_partial',False)):
         raise ValueError('SOURCE_INVENTORY_INCOMPLETE: strict publication requires all selected sources.')
+    imported_dose_basis = dose_contract.FIELD in published_basis and all(
+        session.artifacts.get(key) is None for key in ('corrected_image_paths', 'analysis_image_paths'))
+    mode = camera_mask_mode(session.config, imported_dose_basis=imported_dose_basis)
+    if mode == 'automatic' and session.artifacts.get('source_products') is None:
+        # Direct handovers and documented processed-input derivations have no
+        # native discovery inventory on which to recompute an automatic mask.
+        mode = None
+    previous_payload = check_camera_mask_publication(root, mode)
+    camera_evidence, camera_record, camera_bytes = camera_publication_evidence(
+        session, root, mode, previous_payload)
     dependencies,proposal=_source_dependencies(session,root)
     if revised and not dependencies:
         raise ValueError('SOURCE_CONTENT_REQUIRED: publication requires content identities for the used reconstructed inputs.')
     provenance={}
-    previous = root / MANIFEST
-    previous_payload = json.loads(previous.read_text(encoding='utf-8')) if previous.is_file() else None
     previous_log = (previous_payload or {}).get('required_provenance', {}).get(PROVENANCE_KEY)
     current_log = session_beam_log_record(root, session.artifacts.get('correction_result'))
     if previous_log is not None:
@@ -208,42 +414,11 @@ def publish_processed_dataset(session):
             verify_beam_log_record(root, previous_log)
     if current_log is not None or previous_log is not None:
         provenance[PROVENANCE_KEY] = current_log or previous_log
-    camera_evidence=(session.artifacts.get('camera_hot_pixel_mask')
-        if session.config.get('images',{}).get('camera_hot_pixel_mask_path') else None)
-    if session.config.get('images',{}).get('camera_hot_pixel_mask_path'):
-        from .preflight import validate_camera_hot_pixel_scope
-        from .time_contract import ContractError
-        validate_camera_hot_pixel_scope(session.config, dataset=session.artifacts.get('dataset'),
-            products=session.artifacts.get('source_products'), experiment=session.artifacts.get('experiment'))
-        if not camera_evidence:
-            raise ContractError('CAMERA_MASK_EVIDENCE_REQUIRED', 'Apply the approved camera mask in the image stage before publication.')
-        options=session.config['images']
-        approval_bytes=Path(options['camera_hot_pixel_mask_path']).read_bytes()
-        expected=options['camera_hot_pixel_mask_sha256']
-        if camera_evidence.get('approval_sha256')!=expected:
-            raise ContractError('CAMERA_MASK_EVIDENCE_REQUIRED', 'Loaded image artifacts use a different camera-mask approval; rerun the image stage.')
-        if hashlib.sha256(approval_bytes).hexdigest()!=expected:
-            raise ContractError('CAMERA_MASK_APPROVAL_CHANGED', 'The camera mask approval changed before publication.')
-        relative='processing/camera_hot_pixel_mask.json'
-        approval=contained_path(root,relative)
-        if approval.is_file() and approval.read_bytes()!=approval_bytes:
-            raise ContractError('CAMERA_MASK_OUTPUT_CONFLICT', 'An existing published camera approval differs; choose a new processing alternative.')
-        if not approval.is_file():
-            approval.parent.mkdir(parents=True,exist_ok=True)
-            fd,name=tempfile.mkstemp(dir=approval.parent,prefix='.camera-mask-')
-            try:
-                with os.fdopen(fd,'wb') as handle:handle.write(approval_bytes)
-                try:
-                    os.link(name,approval)
-                except FileExistsError:
-                    if approval.read_bytes()!=approval_bytes:
-                        raise ContractError('CAMERA_MASK_OUTPUT_CONFLICT', 'Another camera-mask approval already occupies the result path.')
-            finally:
-                if os.path.exists(name):os.unlink(name)
-        provenance['camera_hot_pixel_mask']={'path':relative,'sha256':expected}
-        local_record={'role':'published_camera_hot_pixel_mask','path':relative,'sha256':expected,
-            'external':False,'required':True}
-        if local_record not in dependencies:dependencies.append(local_record)
+    if camera_record:
+        provenance['camera_hot_pixel_mask'] = camera_record
+        local_record = {'role': 'published_camera_hot_pixel_mask', **camera_record, 'external': False, 'required': True}
+        if local_record not in dependencies:
+            dependencies.append(local_record)
     if revised:
         required={'config_snapshot':'processing/config_used.ini','recipes':'processing/recipes.json',
             **(session.artifacts.get('processing_required_provenance') or {})}
@@ -255,7 +430,8 @@ def publish_processed_dataset(session):
         for index,record in enumerate(dependencies):
             if record.get('required'):
                 path=contained_path(root,record['path'])
-                if not path.is_file():raise ValueError('REQUIRED_PROVENANCE_MISSING: '+record['path'])
+                if record['path'] != CAMERA_MASK_EVIDENCE or camera_record is None:
+                    if not path.is_file():raise ValueError('REQUIRED_PROVENANCE_MISSING: '+record['path'])
                 provenance['source_content_'+str(index)]={'path':record['path'],'sha256':record['sha256']}
     settings=dict(session.section_config('images'))
     pixel_size=settings.get('pixel_size_um')
@@ -280,9 +456,12 @@ def publish_processed_dataset(session):
     for label,value in (('states',states),('counts',counts),('windows',windows),('timestamp semantics',semantics),('source groups',source_groups)):
         if value is not None and len(value)!=len(images):
             raise ValueError(f'Published {label} must align with the exact image inventory.')
-    output=root/'images/processed_frames';output.parent.mkdir(parents=True,exist_ok=True)
+    output = root / 'images/processed_frames'
+    staging_parent = output.parent.resolve()
+    while not staging_parent.is_dir():
+        staging_parent = staging_parent.parent
     frames=[]
-    with tempfile.TemporaryDirectory(prefix='.publish-',dir=output.parent) as temporary:
+    with tempfile.TemporaryDirectory(prefix='.publish-',dir=staging_parent) as temporary:
         stage=Path(temporary)/'frames';stage.mkdir()
         for index,(image,stamp) in enumerate(zip(images,times)):
             array=np.asarray(image,dtype=np.float32).copy()
@@ -380,64 +559,72 @@ def publish_processed_dataset(session):
                     raise ValueError('Exposure starts after its end.')
                 frame.update(exposure_start_utc=start.isoformat(),exposure_end_utc=end.isoformat(),exposure_support='bounds_only_not_reconstructed_windows')
             frames.append(frame)
-        if output.exists():
+        output_exists = output.exists()
+        if output_exists:
             expected={path.name for path in stage.iterdir()}
             existing={path.name for path in output.iterdir() if path.is_file()}
             if existing!=expected or any(file_digest(output/path.name)!=file_digest(path) for path in stage.iterdir()):
                 raise ValueError('Published frames or support differ. Choose a new Analysis name; existing files were preserved.')
+        payload={'schema_version':SCHEMA_VERSION,'software_version':__version__,
+            'experiment':session.artifacts.require('experiment'),'variant':session.section_config('project').get('variant',''),
+            'frames':frames,'frame_count':len(frames),'source_image_count':session.artifacts.get('source_tiff_count',len(frames)),
+            'timestamp_convention':'aware UTC; null means unavailable, never filesystem mtime',
+            'pixel_size_um':pixel_size,'unit':quantity.get('unit',''),'quantity':quantity,
+            'nci_calibrated':quantity.get('kind')=='calibrated_thickness',
+            'status':inventory.get('status','complete'),'source_inventory':_json_value(inventory),
+            'source_dependencies':dependencies,'normalization_basis':_json_value(session.artifacts.get('normalization_basis') or {}),
+            'proposal_root_relative':Path(os.path.relpath(proposal,root)).as_posix(),
+            'processing_settings':{key:session.config.get(key,{}) for key in ('layout','corrections','background','images')},
+            'config_snapshot':'processing/config_used.ini','required_provenance':provenance}
+        if camera_evidence:
+            payload['camera_hot_pixel_mask'] = camera_evidence
         else:
+            payload['processing_settings']['images']={key:value for key,value in payload['processing_settings']['images'].items()
+                if key not in {'camera_hot_pixel_mask_path','camera_hot_pixel_mask_sha256'}}
+        if any(frame_audits):
+            payload['beam_events']=beam_events_from_audits(frame_audits)
+            payload['beam_placeholder_count']=sum(bool(frame.get('beam_disruption')) for frame in frames)
+            payload['quantitatively_supported_frame_count']=sum(frame['support']['valid_pixels']>0 for frame in frames)
+            payload['failed_source_count']=len(inventory.get('failed_sources',[]))
+            payload['upstream_reference_failed_source_count']=len((inventory.get('upstream_reference_inventory') or {}).get('failed_sources',[]))
+            payload['partial_support_frame_count']=sum(bool(isinstance(state,dict) and np.any(state.get('reason_BEAM_DISRUPTION',False))
+                and not is_beam_disruption(state)) for state in (states or []))
+            payload['incomplete_pixel_support_frame_count']=sum(frame['support']['invalid_pixels']>0 for frame in frames)
+            payload['quantitative_support_status']=('none' if not payload['quantitatively_supported_frame_count'] else
+                'partial' if payload['quantitatively_supported_frame_count']<len(frames) or payload['partial_support_frame_count']
+                    or payload['incomplete_pixel_support_frame_count'] or payload['beam_placeholder_count'] or payload['failed_source_count']
+                    or payload['upstream_reference_failed_source_count'] or inventory.get('status')=='incomplete' else 'complete')
+        code_root=Path(__file__).parent
+        code_paths=('handover.py','provenance.py','image_io.py','reducers.py','measurements.py','sections/images.py',
+            'beam_contract.py','time_contract.py','pixel_states.py','legacy_backend/operando_data.py')
+        if PROVENANCE_KEY in provenance:
+            code_paths+=('beam_log.py','beam_log_reference.py')
+        if 'derivation' in (session.artifacts.get('processing_required_provenance') or {}):
+            code_paths+=('processed_variant.py',)
+        if mode == 'automatic':
+            code_paths += ('automatic_camera_mask.py',)
+        elif mode == 'manual':
+            code_paths += ('camera_hot_pixels.py',)
+        if any(frame.get('ob_footprint') for frame in frames):
+            code_paths+=('ob_footprint.py','ob_footprint_io.py','ob_footprint_recipe.py','ob_footprint_stats.py','ob_support.py')
+        payload['producing_code']={'version':__version__,'sha256':{name:file_digest(code_root/name) for name in code_paths if (code_root/name).is_file()}}
+        identity={key:payload[key] for key in ('frames','pixel_size_um','unit','quantity','nci_calibrated','status','source_inventory','source_dependencies','normalization_basis')}
+        if 'beam_events' in payload:identity['beam_events']=payload['beam_events']
+        if 'camera_hot_pixel_mask' in payload:identity['camera_hot_pixel_mask']=payload['camera_hot_pixel_mask']
+        payload['dataset_id']=hashlib.sha256(json.dumps(identity,sort_keys=True,default=str).encode()).hexdigest()
+        if previous_payload is not None and previous_payload.get('dataset_id')!=payload['dataset_id']:
+            raise ValueError('Published dataset metadata differs. Use a new Analysis name; previous manifest was preserved.')
+        average=session.artifacts.get('average_image_path')
+        if average and Path(average).is_file() and Path(average).is_relative_to(root):
+            payload['average']=Path(average).relative_to(root).as_posix()
+        if mode == 'automatic':
+            _verify_automatic_publication_sources(session)
+        if camera_bytes is not None:
+            _install_camera_evidence(contained_path(root, CAMERA_MASK_EVIDENCE), camera_bytes)
+        if not output_exists:
+            output.parent.mkdir(parents=True, exist_ok=True)
             stage.rename(output)
-    payload={'schema_version':SCHEMA_VERSION,'software_version':__version__,
-        'experiment':session.artifacts.require('experiment'),'variant':session.section_config('project').get('variant',''),
-        'frames':frames,'frame_count':len(frames),'source_image_count':session.artifacts.get('source_tiff_count',len(frames)),
-        'timestamp_convention':'aware UTC; null means unavailable, never filesystem mtime',
-        'pixel_size_um':pixel_size,'unit':quantity.get('unit',''),'quantity':quantity,
-        'nci_calibrated':quantity.get('kind')=='calibrated_thickness',
-        'status':inventory.get('status','complete'),'source_inventory':_json_value(inventory),
-        'source_dependencies':dependencies,'normalization_basis':_json_value(session.artifacts.get('normalization_basis') or {}),
-        'proposal_root_relative':Path(os.path.relpath(proposal,root)).as_posix(),
-        'processing_settings':{key:session.config.get(key,{}) for key in ('layout','corrections','background','images')},
-        'config_snapshot':'processing/config_used.ini','required_provenance':provenance}
-    if camera_evidence:
-        payload['camera_hot_pixel_mask']={**_json_value(camera_evidence),
-            'published_approval':provenance['camera_hot_pixel_mask'], 'reason':'CAMERA_HOT_PIXEL'}
-    else:
-        payload['processing_settings']['images']={key:value for key,value in payload['processing_settings']['images'].items()
-            if key not in {'camera_hot_pixel_mask_path','camera_hot_pixel_mask_sha256'}}
-    if any(frame_audits):
-        payload['beam_events']=beam_events_from_audits(frame_audits)
-        payload['beam_placeholder_count']=sum(bool(frame.get('beam_disruption')) for frame in frames)
-        payload['quantitatively_supported_frame_count']=sum(frame['support']['valid_pixels']>0 for frame in frames)
-        payload['failed_source_count']=len(inventory.get('failed_sources',[]))
-        payload['upstream_reference_failed_source_count']=len((inventory.get('upstream_reference_inventory') or {}).get('failed_sources',[]))
-        payload['partial_support_frame_count']=sum(bool(isinstance(state,dict) and np.any(state.get('reason_BEAM_DISRUPTION',False))
-            and not is_beam_disruption(state)) for state in (states or []))
-        payload['incomplete_pixel_support_frame_count']=sum(frame['support']['invalid_pixels']>0 for frame in frames)
-        payload['quantitative_support_status']=('none' if not payload['quantitatively_supported_frame_count'] else
-            'partial' if payload['quantitatively_supported_frame_count']<len(frames) or payload['partial_support_frame_count']
-                or payload['incomplete_pixel_support_frame_count'] or payload['beam_placeholder_count'] or payload['failed_source_count']
-                or payload['upstream_reference_failed_source_count'] or inventory.get('status')=='incomplete' else 'complete')
-    code_root=Path(__file__).parent
-    code_paths=('handover.py','provenance.py','image_io.py','reducers.py','measurements.py','sections/images.py',
-        'beam_contract.py','time_contract.py','pixel_states.py','legacy_backend/operando_data.py')
-    if PROVENANCE_KEY in provenance:
-        code_paths+=('beam_log.py','beam_log_reference.py')
-    if 'derivation' in (session.artifacts.get('processing_required_provenance') or {}):
-        code_paths+=('processed_variant.py',)
-    if camera_evidence:code_paths+=('camera_hot_pixels.py',)
-    if any(frame.get('ob_footprint') for frame in frames):
-        code_paths+=('ob_footprint.py','ob_footprint_io.py','ob_footprint_recipe.py','ob_footprint_stats.py','ob_support.py')
-    payload['producing_code']={'version':__version__,'sha256':{name:file_digest(code_root/name) for name in code_paths if (code_root/name).is_file()}}
-    identity={key:payload[key] for key in ('frames','pixel_size_um','unit','quantity','nci_calibrated','status','source_inventory','source_dependencies','normalization_basis')}
-    if 'beam_events' in payload:identity['beam_events']=payload['beam_events']
-    if 'camera_hot_pixel_mask' in payload:identity['camera_hot_pixel_mask']=payload['camera_hot_pixel_mask']
-    payload['dataset_id']=hashlib.sha256(json.dumps(identity,sort_keys=True,default=str).encode()).hexdigest()
-    if previous_payload is not None and previous_payload.get('dataset_id')!=payload['dataset_id']:
-        raise ValueError('Published dataset metadata differs. Use a new Analysis name; previous manifest was preserved.')
-    average=session.artifacts.get('average_image_path')
-    if average and Path(average).is_file() and Path(average).is_relative_to(root):
-        payload['average']=Path(average).relative_to(root).as_posix()
-    atomic_json(root/MANIFEST,_json_value(payload))
+        atomic_json(root/MANIFEST,_json_value(payload))
     session.artifacts.put('processed_dataset_path',root/MANIFEST,'images')
     return root/MANIFEST
 
@@ -484,6 +671,7 @@ def load_processed_images(source, *, pattern="", fits_hdu=None, timestamp_timezo
                 required=contained_path(root,record['path'])
                 if not required.is_file() or file_digest(required)!=record.get('sha256'):
                     raise ValueError(f'Required processing provenance changed or missing: {required}')
+        verify_published_automatic_mask(root, payload)
         frames = payload.get("frames", [])
         paths = [contained_path(root, frame["path"]) for frame in frames]
         if len(set(paths)) != len(paths) or len(paths) != payload.get("frame_count"):

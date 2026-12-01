@@ -79,7 +79,8 @@ def execute_changed(proposal, sample, session, config, caller):
 
 
 class PublishedChainProtectionTests(unittest.TestCase):
-    def assert_rejected_without_writes(self, proposal, sample, session, changed, caller, case):
+    def assert_rejected_without_writes(self, proposal, sample, session, changed, caller, case,
+                                       code='DOSE_OUTPUT_CONFLICT'):
         root = Path(session.artifacts.require('results_dir'))
         before = science(root)
         previous = load_processed_images(root, scientific_policy='v3')['dataset_id']
@@ -103,7 +104,7 @@ class PublishedChainProtectionTests(unittest.TestCase):
             renames=renames, checked_files=len(before), changed_files=sorted(
                 name for name in set(before)|set(after) if before.get(name) != after.get(name)),
             load_error=load_error, previous_dataset_id=previous, current_dataset_id=current)
-        self.assertIn('DOSE_OUTPUT_CONFLICT', message or '')
+        self.assertRegex(message or '', code)
         self.assertIn('new Analysis name', message or '')
         self.assertEqual(writes, [])
         self.assertEqual(renames, [])
@@ -123,14 +124,16 @@ class PublishedChainProtectionTests(unittest.TestCase):
                         f'no-bg-to-{mode}-{caller}')
 
     def test_downstream_images_change_blocks_before_upstream_writes(self):
-        for setting, value in (('spatial_pixel_merge', 2), ('white_spot_enabled', True)):
+        for setting, value in (('spatial_pixel_merge', 2), ('camera_hot_pixel_enabled', False)):
             for caller in ('batch', 'fresh', 'same_corrections'):
                 with self.subTest(setting=setting, caller=caller), tempfile.TemporaryDirectory() as temp:
                     proposal, _, sample, _, session = publish(Path(temp), background=True)
                     _, changed = load_config(snapshot_path(session.artifacts.require('results_dir')))
                     changed['images'][setting] = value
                     self.assert_rejected_without_writes(proposal, sample, session, changed, caller,
-                        f'images-{setting}-{caller}')
+                        f'images-{setting}-{caller}', code=(
+                            'CAMERA_MASK_OUTPUT_CONFLICT|DOSE_OUTPUT_CONFLICT'
+                            if setting == 'camera_hot_pixel_enabled' else 'DOSE_OUTPUT_CONFLICT'))
 
     def test_added_or_restored_acquisition_slots_block_before_first_frames_rewrite(self):
         for change in ('added', 'restored'):
@@ -160,6 +163,7 @@ class PublishedChainProtectionTests(unittest.TestCase):
             failed.write_bytes(b'corrupt selected acquisition')
             config['corrections']['allow_partial'] = True
             config['background'].update(source_mode='first_frames', background_path='', n_images=2, allow_partial=True)
+            config.setdefault('images', {})['camera_hot_pixel_enabled'] = False
             session = create_session('exsitu', config)
             with metadata_clock(5):
                 for action in ('project', 'corrections', 'background', 'images'):

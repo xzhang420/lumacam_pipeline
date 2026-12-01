@@ -20,7 +20,6 @@ from lumacam_pipeline.reducers import aggregate_frames, spatial_average
 from lumacam_pipeline.section import PipelineSession
 from lumacam_pipeline.sections.images import AveragingSection
 from lumacam_pipeline.sections.outputs import _ob_display
-from lumacam_pipeline.white_spots import filter_footprint_frame
 
 
 MEASURED = {"region": "whole", "methods": ["mean"]}
@@ -149,15 +148,15 @@ class FootprintSupportTests(unittest.TestCase):
         np.testing.assert_array_equal(difference["ob_first_measured_values"], np.where(measured, -2., np.nan))
         self.assertTrue(np.isfinite(mixed_result.values).all())
 
-    def test_filter_cannot_borrow_estimated_neighbors_for_measured_result(self):
+    def test_reducers_preserve_isolated_measured_signal(self):
         image = np.full((5, 5), 100.)
         measured = np.zeros_like(image, bool)
         measured[2, 2] = True
         image[~measured] = 1.
         state = footprint_state(np.ones_like(image), np.where(measured, image, np.nan), False, measured, ~measured)
-        filtered, changed, _, result = filter_footprint_frame(image, state, method="abs", threshold=1.)
-        self.assertEqual(filtered[2, 2], 100)
-        self.assertFalse(changed[2, 2])
+        aggregated, result = aggregate_frames([image], [state])
+        self.assertEqual(aggregated.values[2, 2], 100)
+        self.assertFalse(result["imputed"][2, 2])
         self.assertEqual(result["ob_first_measured_values"][2, 2], 100)
 
     def test_default_display_excludes_inferred_pixels_and_preserves_storage(self):

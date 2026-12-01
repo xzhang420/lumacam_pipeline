@@ -209,6 +209,7 @@ _DEFAULTS = {'average': {'collect_in_proposal': False, 'enabled': True, 'filenam
                  'vmax': None,
                  'vmin': None},
  'images': {'allow_partial': False,
+            'camera_hot_pixel_enabled': True,
             'camera_hot_pixel_mask_path': '',
             'camera_hot_pixel_mask_sha256': '',
             'crop_roi': None,
@@ -500,7 +501,7 @@ SETTINGS['image_measurements.mask']=SettingSpec(**{**asdict(SETTINGS['image_meas
     'validation':'2D boolean inclusion array in image row/column coordinates; true includes, false geometrically excludes; shape must match input.'})
 
 # The scientific defaults were explicitly approved with this policy version.
-for _name in ('background.clip_negatives','synchronization.tolerance_seconds','image_measurements.include_imputed','images.zero_policy'):
+for _name in ('images.camera_hot_pixel_enabled','background.clip_negatives','synchronization.tolerance_seconds','image_measurements.include_imputed','images.zero_policy'):
     _old = SETTINGS[_name]
     SETTINGS[_name] = SettingSpec(**{**asdict(_old), 'source':'approved_scientific_policy:portable-v3'})
 
@@ -551,7 +552,7 @@ def setting_catalog():
                    'allowed_workflow_roles': actions.get(spec.section,{}).get('allowed_workflow_roles',['processing','visualization']),
                    'products': actions.get(spec.section,{}).get('products',[]),
                    'path_semantics':paths.get(name),**({'alias_of':PARAMETER_ALIASES[name]} if name in PARAMETER_ALIASES else {})}
-            for name,spec in SETTINGS.items()}
+            for name,spec in SETTINGS.items() if not name.startswith('images.white_spot_')}
 
 
 def issue(code, message, *, setting=None, action=None, question=None):
@@ -651,7 +652,7 @@ def validate_config(values, *, actions=None, role=None):
         issues.append(issue('CAMERA_MASK_APPROVAL_REQUIRED', 'Camera masking requires both the explicitly approved mask path and its SHA-256.', setting='images.camera_hot_pixel_mask_path'))
     if mask_digest and (not isinstance(mask_digest, str) or len(mask_digest) != 64 or any(char not in '0123456789abcdef' for char in mask_digest)):
         issues.append(issue('CAMERA_MASK_APPROVAL_REQUIRED', 'The approved camera mask SHA-256 must contain 64 lowercase hexadecimal characters.', setting='images.camera_hot_pixel_mask_sha256'))
-    if mask_path:
+    if mask_path and images.get('camera_hot_pixel_enabled', True):
         workflow = values.get('workflow', {})
         if ((role is not None and role != 'processing')
                 or ('role' in workflow and workflow['role'] != 'processing')
@@ -716,7 +717,7 @@ def v3_defaults(preset='operando_nci', values=None):
                 'segments','capacity_anchor','adding_current_sign','zero_current_ma','conversion_basis',
                 'unit_mapping','timestamp_timezone','timestamp_folds','earlier_origin','time_origin'),
             'timing': tuple(_DEFAULTS['timing']),
-            'images': ('allow_partial','zero_policy','include_imputed'),
+            'images': ('allow_partial','zero_policy','include_imputed','camera_hot_pixel_enabled'),
             'image_measurements': ('include_imputed','zero_policy'),
         }.items():
             for key in keys:

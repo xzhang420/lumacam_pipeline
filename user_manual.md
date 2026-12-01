@@ -6,7 +6,7 @@ Use [README.md](README.md) for setup and the three common tasks. This manual exp
 
 ## Select the right workspace
 
-**Processing notebook:** reconstructed image inputs → reference/beam/background corrections → optional white-spot filtering, crop and merging → publication and averaging. It does not reconstruct TPX3 packets.
+**Processing notebook:** reconstructed image inputs → reference/beam/background corrections → camera hot-pixel exclusion, crop and merging → publication and averaging. Raw detector reconstruction is a separate workflow.
 
 **Visualization notebook:** published processing result, portable TIFF/FITS collection or reconstructed ToF cube → measurements and exports. It does not apply processing corrections to those images. Operando NCI and Ex situ NCI can use image-only work; EC is optional. Time of flight does not imply an NCI thickness calibration.
 
@@ -29,8 +29,7 @@ For scripts, use `catalog`, `inspect` and `process/visualize --validate-only`. U
 | Beam correction | Uses each image's included acquisition windows, declared maximum supported beam interval and the reference normalization basis |
 | Background | Separate shared BG, or median of the explicitly selected first N acquisition records after their individual corrections |
 | Negative clipping | Off for new signed quantitative BG work; an explicit legacy choice remains reproducible |
-| White spots | Optional local bright-outlier replacement. Changed pixels are recorded as imputed. |
-| Camera hot pixels | Optional exclusion of reviewed regions that recur at fixed coordinates in the reconstructed stack. |
+| Camera hot pixels | Automatic exclusion of persistent detector coordinates in native v3 count processing. Choose a reviewed mask or turn exclusion off. |
 | Crop | Changes represented image area; does not change the physical electrode-area declaration |
 | Temporal merge | Mean/median retain units; pre-contract sums require a declared count-like quantity and complete per-pixel contributors; new own-dose products require mean/median |
 | Spatial merge | Averages neighboring pixels and records their remaining geometric/valid support |
@@ -38,6 +37,18 @@ For scripts, use `catalog`, `inspect` and `process/visualize --validate-only`. U
 | Partial publication | Off by default; an explicit choice publishes only the exact successful subset with incomplete status and exclusions |
 
 ### Review a camera hot-pixel mask
+
+Automatic masking is enabled by default for native v3 count processing. For
+each experiment and variant, each usable original frame supplies its own P95
+from eligible positive counts. The automatic mask excludes a detector coordinate
+when its count is strictly greater than 10 times that frame's P95 in more than
+10% of the coordinate's eligible frames, with at least two hits. All usable
+sample frames then share the same exclusion. A single hit cannot trigger an
+automatic exclusion. The pipeline preserves the original count images.
+
+Clear **Exclude persistent camera hot pixels** to turn masking off and retain
+any saved review selection. **Use automatic mask** switches from a saved review
+to automatic detection and leaves the approval file available for later use.
 
 Select one experiment and reconstructed count-image variant in the processing
 notebook. Confirm that the selected frames share the same camera coordinate grid.
@@ -60,11 +71,11 @@ stationary sample feature can also recur, so choose the regions based on the
 preview and any independent detector evidence available.
 
 Approve the reviewed regions and choose a named processing alternative. The
-approved mask is bound to the source images and selected settings. A changed
-selection needs a new review. The pipeline applies the mask to corrected images
-before local white-spot filtering, cropping or merging, and carries the
-exclusions into publication and subsequent measurements. Means use the
-remaining eligible support. The exclusion covers the selected coordinates.
+approved mask overrides the automatic mask and is bound to the source images
+and selected settings. A changed selection needs a new review. The pipeline
+applies the exclusion to corrected images before cropping or merging and carries
+it into publication and subsequent measurements. Means use the remaining eligible
+support. The exclusion covers the selected coordinates.
 Any signal already spread beyond them during reconstruction or reference
 preparation remains in the data.
 

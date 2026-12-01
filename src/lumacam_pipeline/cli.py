@@ -53,7 +53,6 @@ def _parser():
     derive.add_argument('--pixel-size-um', type=float)
     derive.add_argument('--unit', default='')
     derive.add_argument('--background-basis', help='Explicit compatible background basis: informed declaration text or a JSON object with compatible, quantity_kind, unit and basis')
-    derive.add_argument('--white-spot-absolute-threshold', type=float)
     catalog = subparsers.add_parser("catalog", help="Machine-readable typed actions and settings")
     catalog.add_argument("--kind", choices=("all", "actions", "settings"), default="all")
     init = subparsers.add_parser("init-config", help="Initialize an explicit v3 INI")
@@ -174,9 +173,6 @@ def _main(argv=None):
     if args.command == 'derive-background':
         from .processed_variant import derive_background_variant
         from .paths import resolve_local_path
-        threshold = args.white_spot_absolute_threshold
-        settings = {'white_spot_enabled': threshold is not None, 'white_spot_method': 'abs',
-                    'white_spot_threshold': threshold if threshold is not None else 8}
         basis = args.background_basis
         if basis:
             try: basis = json.loads(basis)
@@ -185,7 +181,7 @@ def _main(argv=None):
             resolve_local_path(args.background,Path.cwd(),field='derive-background background'),
             resolve_local_path(args.output,Path.cwd(),field='derive-background output'), experiment=args.name,
             variant=args.product_variant, timestamp_timezone=args.timezone, pixel_size_um=args.pixel_size_um,
-            unit=args.unit, white_spots=settings, strict_contract=True, background_basis=basis)
+            unit=args.unit, strict_contract=True, background_basis=basis)
         manifest = result / 'processing/processed_dataset.json'
         payload = json.loads(manifest.read_text(encoding='utf-8'))
         print(json.dumps({'processed_dataset': str(manifest),'completeness':payload.get('status','unknown'),

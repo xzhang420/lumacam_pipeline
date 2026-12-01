@@ -45,7 +45,7 @@ from .time_contract import ContractError
 from .result_layout import average_filename, named_directory, result_directory, shared_directory, snapshot_path
 from .section import SectionState
 from .modes import LEGACY_MODE_ALIASES
-from .white_spots import effective_image_settings, filter_settings
+from .white_spots import effective_image_settings
 
 
 BATCH_SECTION_LABELS = {
@@ -448,10 +448,7 @@ def _protect_batch_row(row, identity=None):
 def _common_validation_errors(config, sections, variant, *, check_echem=True):
     errors = []
     if "images" in sections and config.get("images", {}).get("white_spot_enabled", False):
-        try:
-            filter_settings(config["images"])
-        except ValueError as exc:
-            errors.append(str(exc))
+        errors.append("WHITE_SPOT_FILTER_RETIRED: Disable retired white-spot replacement for new processing.")
     corrections = config.get("corrections", {})
     if "corrections" in sections:
         prepared_mode = uses_prepared_ob(corrections)
@@ -660,6 +657,18 @@ def validate_batch(
                 signature = _digest({"samples": signature, "reference": correction_inputs["reference_identity"],
                     "sample_content": input_content_records([("raw_sample", product.path) for product in products]),
                     "background_content": input_content_records([("prepared_background", shared_bg)])})
+            from .preflight import automatic_camera_mask_enabled
+            if "images" in normalized_sections and automatic_camera_mask_enabled(row_config):
+                from .automatic_camera_mask import ALGORITHM_ID
+                from .handover import camera_source_description
+                from .camera_hot_pixels import SIDECARS
+                source_paths = [Path(product.path) for product in products]
+                signature = _digest({'previous': signature, 'automatic_mask_policy': ALGORITHM_ID,
+                    'inputs': [(camera_source_description(path, dataset.proposal_root or dataset.input_path),
+                                camera_source_description(path.resolve(), dataset.proposal_root or dataset.input_path),
+                                _file_sha256(path) if path.is_file() else None)
+                               for source in source_paths for path in
+                               (source, *(Path(str(source) + suffix) for suffix in SIDECARS))]})
             if camera is not None:
                 signature = _digest({'input_signature':signature,
                     'camera_hot_pixel_mask_sha256':row_config['images']['camera_hot_pixel_mask_sha256'],
@@ -1314,6 +1323,7 @@ def prepare_shared_ob_background(
         # different shared BG experiment. Keep the sample recipe intact.
         background_config.setdefault('images', {}).pop('camera_hot_pixel_mask_path', None)
         background_config['images'].pop('camera_hot_pixel_mask_sha256', None)
+        background_config['images']['camera_hot_pixel_enabled'] = False
         background_config.setdefault("background", {})["enabled"] = True
         background_config.setdefault("project", {}).update(
             {
@@ -1493,6 +1503,25 @@ def _protect_batch_beam_log(root):
         ) from exc
     if record is not None:
         verify_beam_log_record(root, record)
+
+
+def _published_automatic_mask(root, *, expected=None):
+    """Verify portable detector-mask evidence before reusing a completed job."""
+    from .handover import MANIFEST, verify_published_automatic_mask
+    manifest = root / MANIFEST
+    if manifest.is_file():
+        try:
+            published = json.loads(manifest.read_bytes())
+            record = verify_published_automatic_mask(root, published)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ContractError('CAMERA_MASK_OUTPUT_CONFLICT',
+                                'Published automatic camera-mask evidence changed or is missing.') from exc
+        if record is not None and (expected is None or expected == record):
+            return record
+    if expected is not None:
+        raise ContractError('CAMERA_MASK_OUTPUT_CONFLICT',
+                            'The completed batch requires its original automatic camera-mask publication.')
+    return None
 
 
 def _regenerable_report_artifact(relative):
@@ -1675,6 +1704,13 @@ def run_batch(
         "ob_footprint_recipe" in row.get("corrections", {}) for row in (experiment_overrides or {}).values()))
     for row in report.rows:
         _protect_batch_beam_log(row.result_dir)
+        saved_completion = row.result_dir / 'processing' / f'batch_{safe_name}.json'
+        if saved_completion.is_file():
+            try:
+                expected_mask = json.loads(saved_completion.read_text()).get('automatic_camera_mask')
+            except (ValueError, OSError):
+                expected_mask = None
+            _published_automatic_mask(row.result_dir, expected=expected_mask)
         candidate=_batch_row_config(base_config,row.experiment,experiment_overrides,data_path,report.sections)
         if prospective_shared is not None and 'corrections' in report.sections:
             prospective=_batch_row_config(prospective_shared,row.experiment,experiment_overrides,data_path,report.sections)
@@ -1941,6 +1977,8 @@ def run_batch(
                     message="INCOMPLETE: explicit successful-source subset; exclusions remain in provenance."
                     if dose_contract.active(experiment_config):
                         _record_partial_publication(row.result_dir,inventory)
+                mask_proof = (_published_automatic_mask(row.result_dir)
+                              if {'images', 'average'}.intersection(report.sections) else None)
                 sentinel.parent.mkdir(parents=True, exist_ok=True)
                 sentinel.write_text(
                     json.dumps(
@@ -1952,6 +1990,7 @@ def run_batch(
                             "recipe_hash": row_recipe_hash,
                             "input_signature": row.input_signature,
                             "sections": list(report.sections),
+                            **({"automatic_camera_mask":mask_proof} if mask_proof else {}),
                             "completed_at": finished,
                             **({"dose_execution_contract":dose_contract.DOSE_CONTRACT} if dose_contract.active(experiment_config) else {}),
                             **({"dose_execution_basis": admitted_bases[row.experiment]} if row.experiment in admitted_bases else {}),

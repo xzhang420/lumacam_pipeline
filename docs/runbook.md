@@ -111,6 +111,14 @@ Use the detailed log for exposure windows, integrals for individual acquisition 
 
 ### Review persistent camera hot pixels
 
+Native v3 count processing automatically estimates a fixed camera mask for each
+experiment and variant. A coordinate must exceed 10 × that frame's eligible
+positive-pixel P95 in more than 10% of its eligible frames, with at least two
+hits. A reviewed mask takes precedence when one is specified. Set
+`images.camera_hot_pixel_enabled = False` to turn off both modes and retain the
+saved review path and SHA-256 for future use. Automatic masking excludes fixed
+coordinates before crop or merge and preserves transient bright counts.
+
 Use the processing notebook's camera hot-pixel controls to inspect percentiles,
 choose the recurrence rule, preview candidate regions, and approve the regions
 to exclude. The Python API lives in `lumacam_pipeline.camera_hot_pixels`.
@@ -142,7 +150,7 @@ for figure in render_camera_mask(selected):
 
 settings = approve_camera_mask(selected, approval_path)
 # Discover the same experiment and variant with a new Project > Analysis name.
-session.configure("images", **settings)
+session.configure("images", camera_hot_pixel_enabled=True, **settings)
 ```
 
 The approval file path and its SHA-256 are the processing image settings.
@@ -151,12 +159,10 @@ the mask reason in frame support. Visualization uses those published states.
 Reuse the same source selection and approval file when resuming. A different
 stack or changed approval requires a new preview and a distinct result.
 
-For strict recurrence, pass `strict_recurrence=True`. A 10% rule then needs
-28 votes with 270 eligible frames. Pass `single_frame_multiplier=100` to add
-coordinates that exceed 100 times that frame’s percentile. Those coordinates
-are applied in their original acquisition slot. The approval records these
-coordinate lists and the chosen fixed regions together. The two options are
-off by default.
+For a custom reviewed recurrence rule, pass `strict_recurrence=True` to require
+votes strictly above the declared percentage. A 10% rule then needs 28 votes
+with 270 eligible frames. Historical approvals that explicitly bind additional
+per-frame coordinates retain those exclusions in their original acquisition slots.
 
 ### Correction and analysis contracts
 
@@ -374,6 +380,8 @@ python -m lumacam_pipeline derive-background --input RESULT --background BG.tiff
 ```
 
 Replace the basis placeholder with the actual supported declaration; do not use it to bypass missing evidence. A JSON object with `compatible=true`, matching `quantity_kind`/`unit`, and nonblank `basis` is also accepted. The CLI preserves the published source quantity and incomplete inventory. `--unit` checks compatibility; it cannot turn a ratio into thickness. Missing basis or contradictory units block before output writes.
+
+The derived result carries forward the source pixel states, including previous camera exclusions and historical white-spot imputation. The operation performs background subtraction with masking off for this already-corrected input.
 
 ## Paths and relocation
 

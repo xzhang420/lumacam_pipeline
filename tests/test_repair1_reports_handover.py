@@ -41,6 +41,8 @@ class RepairReportsHandoverTests(unittest.TestCase):
             'reason_source_missing':np.zeros((8,8),bool),'incomplete_area_support':np.zeros((8,8),bool)}
         state['invalid'][0,0]=True;state['reason_source_missing'][0,0]=True
         state['imputed'][0,1]=True
+        if config['images'].get('white_spot_enabled'):
+            state['imputed_white_spot']=state['imputed'].copy()
         count={'nominal_count':2,'valid_count':np.where(state['invalid'],0,2),'imputed_count':state['imputed'].astype(int)}
         selected=[str(path) for path in paths]+([str(root/'missing.tiff')] if partial else [])
         inventory={'selected_sources':selected,'successful_sources':[str(path) for path in paths],
@@ -110,6 +112,18 @@ class RepairReportsHandoverTests(unittest.TestCase):
         result=derive_background_variant(ratio_um,self.background(),self.root/'ratio_um_derived',experiment='s',variant='bg',
             unit='um',strict_contract=True,background_basis='Declared compatible ratio basis; unit label retained from source metadata.')
         self.assertEqual(load_processed_images(result)['quantity']['kind'],'reference_ratio')
+
+    def test_derivation_preserves_historical_white_spot_states(self):
+        _, source = self.processed(settings={'images': {'white_spot_enabled': True}})
+        before = load_processed_images(source, scientific_policy='v3')
+        derived = self.derive(source, self.background())
+        after = load_processed_images(derived, scientific_policy='v3')
+        for original, current in zip(before['pixel_states'], after['pixel_states']):
+            self.assertTrue(original['imputed_white_spot'][0, 1])
+            np.testing.assert_array_equal(current['imputed_white_spot'], original['imputed_white_spot'])
+        _, saved = load_config(derived/'processing/config_used.ini')
+        self.assertFalse(saved['images']['camera_hot_pixel_enabled'])
+        self.assertNotIn('white_spot_enabled', saved['images'])
 
     def test_absent_or_incompatible_background_basis_fails_before_writes(self):
         _,source=self.processed();background=self.background()

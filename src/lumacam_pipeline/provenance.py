@@ -34,6 +34,10 @@ def recipe_for(session, section, *, source_stage=None):
     if section == "background":
         recipe["corrections"] = _settings(session.section_config("corrections"))
     if section in {"images", "average"}:
+        from .preflight import automatic_camera_mask_enabled
+        if automatic_camera_mask_enabled(session.config):
+            from .automatic_camera_mask import ALGORITHM_ID
+            recipe['automatic_camera_mask'] = ALGORITHM_ID
         if section == "average":
             recipe["images"] = _settings(effective_image_settings(session.section_config("images")))
         stage = source_stage or ("background" if session.artifacts.has("analysis_image_dir") else
@@ -69,6 +73,9 @@ def check_recipe(session, section):
         products=session.artifacts.get('source_products'), experiment=session.artifacts.get('experiment'))
     if session.config.get("workflow", {}).get("role") == "visualization":
         return
+    if section in GUARDED_SECTIONS:
+        from .white_spots import reject_legacy_white_spots
+        reject_legacy_white_spots(session.section_config('images'))
     if (section == "images" and session.config.get("workflow", {}).get("role") != "processing"
             and not session.section_config("images").get("white_spot_enabled", False)):
         return
